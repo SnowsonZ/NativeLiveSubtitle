@@ -1,29 +1,73 @@
 import Foundation
 
 struct LLMTranslationConfig: Sendable, Equatable {
-    let baseURL: String
+    let endpoint: URL
     let model: String
     let apiKey: String
+
+    static func endpoint(for baseURL: String) -> URL? {
+        let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return nil }
+
+        let hasScheme = base.contains("://")
+        guard var components = URLComponents(string: hasScheme ? base : "https://\(base)"),
+              let host = components.host?.lowercased(), !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil else { return nil }
+
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        let isLoopback = host == "localhost" || host == "[::1]" || host == "::1"
+            || (octets.count == 4 && octets.first == "127" && octets.allSatisfy { UInt8($0) != nil })
+        let scheme = hasScheme ? components.scheme?.lowercased() : (isLoopback ? "http" : "https")
+        guard scheme == "https" || (scheme == "http" && isLoopback) else { return nil }
+
+        components.scheme = scheme
+        components.host = host
+        if (scheme == "https" && components.port == 443) || (scheme == "http" && components.port == 80) {
+            components.port = nil
+        }
+        var path = components.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+        components.percentEncodedPath = path.hasSuffix("/chat/completions") ? path : path + "/chat/completions"
+        return components.url
+    }
+}
+
+private final class TranslationSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
 }
 
 /// Lightweight, HTTP/2 keep-alive OpenAI-compatible translator with rolling 2-sentence context.
 /// Works seamlessly with local llama-server / Ollama / MLX-LM and cloud APIs (Gemini Flash-Lite, DeepSeek, OpenAI).
 actor OpenAICompatibleTranslator {
+    private struct HistoryScope: Equatable {
+        let endpoint: URL
+        let contextID: UUID
+    }
+
     private let session: URLSession
+    private var historyScope: HistoryScope?
     private var recentHistory: [(source: String, target: String)] = []
     private let maxHistoryCount = 2
 
     init() {
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 6.0
         cfg.timeoutIntervalForResource = 8.0
         cfg.httpMaximumConnectionsPerHost = 4
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
         cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
-    }
-
-    func resetContext() {
-        recentHistory.removeAll()
+        self.session = URLSession(configuration: cfg, delegate: TranslationSessionDelegate(), delegateQueue: nil)
     }
 
     func translate(
@@ -31,20 +75,12 @@ actor OpenAICompatibleTranslator {
         sourceLang: AppLanguage,
         targetLang: AppLanguage,
         config: LLMTranslationConfig,
+        contextID: UUID? = nil,
         recordHistory: Bool
     ) async throws -> (text: String, latencyMs: Double) {
+        try Task.checkCancellation()
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanText.isEmpty else { return ("", 0) }
-
-        var trimmedBase = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !trimmedBase.contains("://") {
-            let isLocal = trimmedBase.hasPrefix("localhost") || trimmedBase.hasPrefix("127.") || trimmedBase.hasPrefix("0.0.0.0")
-            trimmedBase = (isLocal ? "http" : "https") + "://" + trimmedBase
-        }
-        let endpointStr = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
-        guard let url = URL(string: endpointStr) else {
-            throw NSError(domain: "LLMTranslator", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的 API 地址：\(endpointStr)"])
-        }
 
         let modelName = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !modelName.isEmpty else {
@@ -59,7 +95,12 @@ actor OpenAICompatibleTranslator {
         - Preserve proper nouns and technical terms naturally.
         """
 
-        if !recentHistory.isEmpty {
+        let scope = contextID.map { HistoryScope(endpoint: config.endpoint, contextID: $0) }
+        if let scope, scope != historyScope {
+            historyScope = scope
+            recentHistory.removeAll()
+        }
+        if scope != nil, !recentHistory.isEmpty {
             let ctxLines = recentHistory.map { "Prev: \($0.source) => \($0.target)" }.joined(separator: "\n")
             systemPrompt += "\nRecent subtitle context for pronoun/term consistency:\n\(ctxLines)"
         }
@@ -80,7 +121,7 @@ actor OpenAICompatibleTranslator {
             payload["think"] = false
         }
 
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: config.endpoint)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -89,6 +130,7 @@ actor OpenAICompatibleTranslator {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
+        try Task.checkCancellation()
         let t0 = CFAbsoluteTimeGetCurrent()
         let (data, response) = try await session.data(for: req)
         let latencyMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -97,9 +139,8 @@ actor OpenAICompatibleTranslator {
             throw NSError(domain: "LLMTranslator", code: -3, userInfo: [NSLocalizedDescriptionKey: "未收到有效 HTTP 响应"])
         }
         guard (200...299).contains(http.statusCode) else {
-            let bodySnippet = String(data: data.prefix(240), encoding: .utf8) ?? ""
             throw NSError(domain: "LLMTranslator", code: http.statusCode, userInfo: [
-                NSLocalizedDescriptionKey: "API 返回 HTTP \(http.statusCode)：\(bodySnippet)"
+                NSLocalizedDescriptionKey: "API 返回 HTTP \(http.statusCode)"
             ])
         }
 
@@ -112,7 +153,7 @@ actor OpenAICompatibleTranslator {
         }
 
         let cleanedOutput = Self.stripThinkingAndQuotes(content)
-        if recordHistory && !cleanedOutput.isEmpty {
+        if recordHistory, let scope, scope == historyScope, !cleanedOutput.isEmpty {
             recentHistory.append((cleanText, cleanedOutput))
             if recentHistory.count > maxHistoryCount {
                 recentHistory.removeFirst()

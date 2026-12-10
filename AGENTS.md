@@ -32,25 +32,21 @@
 | `Sources/UI/SettingsAndMenuUI.swift` | 紧凑控制中心风格 `MenuBarPopoverView`（`274pt` 宽）与无缝分栏 Bento 风格 `SettingsView`（`764×516`） | `MenuBarPopoverView`, `SettingsSection`, `SettingsView` |
 | `Sources/UI/Hotkeys.swift` | Carbon 全局快捷键（`⌥⌘S/H/B/T/D`） | `GlobalHotkeyManager`, `GlobalHotkeyAction` |
 | `Resources/AppIcon.icns` | 扁平三色声波字幕气泡应用图标 | — |
-| `scripts/build.sh` | 递归编译 `Sources/**/*.swift`、嵌入 `*.dylib`、生成 `Info.plist` + `AppIcon.icns`、代码签名与严格校验，产物输出至 `build/` 与 `/tmp/LiveSubtitle.{app,zip}` | `TRANSCRIBE_LIB_DIR` 环境变量 |
+| `scripts/build.sh` | 编译 Swift 源码、生成 App、按需嵌入 Qwen 动态库和许可证、签名并打包至 `build/LiveSubtitle.{app,zip}` | `TRANSCRIBE_LIB_DIR`、`SIGN_ID`、`BUNDLE_ID` |
 | `scripts/generate_icon.swift` | 程序化生成 16px–1024px 扁平图标集（`.iconset`） | — |
 
 ---
 
-## 3. 编译、签名与安全重启命令
+## 3. 构建与启动
 
-### 编译、签名与校验
+退出运行中的 LiveSubtitle 后执行构建。脚本须以退出码 `0` 结束，输出 `Info.plist: OK`，并通过 `codesign --verify --deep --strict`。
+
 ```bash
 bash scripts/build.sh
+open build/LiveSubtitle.app
 ```
-- 必须以退出码 `0` 结束，输出 `Info.plist: OK`，并通过 `codesign --verify --deep --strict`。
-- 如需指定自定义动态库路径：`TRANSCRIBE_LIB_DIR=/path/to/libs bash scripts/build.sh`。
 
-### 本地安全安装与重启（重要）
-切勿在 `pkill` 后立即无延时执行 `rm -rf && cp -R && open`，否则 LaunchServices 会发生竞态报错 `_LSOpenURLsWithCompletionHandler() failed with error -600 (procNotFound)`。请始终使用以下命令：
-```bash
-pkill -9 -x LiveSubtitle 2>/dev/null; sleep 1; rm -rf /Applications/LiveSubtitle.app && cp -R /tmp/LiveSubtitle.app /Applications/ && xattr -cr /Applications/LiveSubtitle.app && open -n /Applications/LiveSubtitle.app
-```
+修改签名或打包时，按 [贡献指南](CONTRIBUTING.md#二进制分发) 核对动态库、许可证和公证流程。
 
 ---
 
@@ -61,7 +57,7 @@ pkill -9 -x LiveSubtitle 2>/dev/null; sleep 1; rm -rf /Applications/LiveSubtitle
 2. **SwiftUI `HierarchicalShapeStyle` 三元表达式**：必须显式书写 `Color.primary : Color.primary.opacity(...)`，切勿简写为 `.primary : .primary.opacity(...)`。
 
 ### B. 已验证的 `libtranscribe.dylib`（v0.5.2）C ABI
-- 运行时通过 `dlopen` 从 `Bundle.main.privateFrameworksPath` 动态加载（开发回退路径 `/tmp/transcribe-metal/transcribe-native-macos-arm64-metal`）。
+- 运行时通过 `dlopen` 动态加载，目录顺序见本文件第 6 节。
 - `transcribe_model_load_params`：偏移量 **`0x08`** 为 `uint32_t backend`（`0` = Metal/自动，`1` = 严格 CPU）。
 - `transcribe_vad_result`：偏移量 **`0x08`** 为 `Int32 n_probs`。
 - `silero-vad-v6.2-F32.gguf` 始终以 `backend = 1`（严格 CPU）加载：每秒音频耗时约 `7.3 ms`，**0% GPU 占用**。
@@ -79,7 +75,7 @@ pkill -9 -x LiveSubtitle 2>/dev/null; sleep 1; rm -rf /Applications/LiveSubtitle
 - **底部锚定 HUD 工具栏**：在 `SubtitleOverlayView` 中，工具栏位于字幕文本**下方**的底部对齐 `VStack` 内，确保字幕换行增高时向上生长，工具栏位置稳固不动。`DragCatcherView.hitTest` 对 `point.y <= 48`（AppKit 底部原点坐标系）放行点击，保证 HUD 按钮可点击。
 - **无外层虚线边框**：保持悬浮面板纯净，不绘制任何调试或选中虚线框。
 - **播放器控制条避让**：`avoidBottomPlayerBar` 默认值为 `false`（`schemaVersion = 241`），确保停靠底部时鼠标靠近不会自动弹开。
-- **默认纯音频捕获**：当 `adaptiveContrast == false` 时仅运行 `CoreAudioTapCapture`（无视频帧采样，无 macOS 紫色录屏图标）。
+- **音频采集范围**：`adaptiveContrast == false` 时优先使用 `CoreAudioTapCapture`，失败后按相同范围回退到 ScreenCaptureKit。只有自适应对比度使用屏幕帧输出。「指定应用」目标不可用时停止启动。异步启动阶段须响应停止。
 - **macOS SwiftUI `Menu` 渲染怪癖**：切勿在 `.menuStyle(.borderlessButton)` 内部放置 `HStack { Text; Image("chevron.down") }`——macOS 会反转图标顺序并吞掉背景色。应在 `Menu` 内仅放单个 `Text`，将胶囊背景和边框加在外层容器上。
 
 ---
@@ -88,17 +84,19 @@ pkill -9 -x LiveSubtitle 2>/dev/null; sleep 1; rm -rf /Applications/LiveSubtitle
 
 当前 `schemaVersion`：**`241`**（`Sources/App/App.swift`）。
 核心默认值：
-- `asrEngine`：`.qwen3Metal`（若本地无 GGUF 模型则自动回退至 `.appleNative`）
+- `asrEngine`：Qwen 模型和动态库均可用时为 `.qwen3Metal`，其余情况为 `.appleNative`
 - `displayMode`：`.translated`（与旧版 `showSourceText: Bool` 双向同步）
 - `subtitleFont`：`.system`（SF Pro）、`fontSize`：`16`、`maxSubtitleWidth`：`400`、`backgroundOpacity`：`0.24`
 - `textHuggingBackdrop`：`true`、`adaptiveContrast`：`false`、`autoAdjustHeight`：`true`
 - `dockPosition`：`.bottom`、`clickThrough`：`true`、`avoidBottomPlayerBar`：`false`
 - `minConfirmedHoldSeconds`：`1.0`、`silenceFadeSeconds`：`4.0`、`enableEnergySleep`：`true`
 
+LLM API 密钥按 API 地址存入 macOS 钥匙串。
+
 ---
 
 ## 6. 本地开发模型与动态库路径
 
-- GGUF 模型目录：`~/Library/Application Support/hex/models/`（`Qwen3-ASR-0.6B-Q8_0.gguf`、`silero-vad-v6.2-F32.gguf`）
-- 原生动态库默认查找目录：`/tmp/transcribe-metal/transcribe-native-macos-arm64-metal/`（可通过 `TRANSCRIBE_LIB_DIR` 覆盖）
-- 注意：`SystemLanguageModel.default.availability` 在部分机型或地区可能返回 `unavailable(deviceNotEligible)`，请勿假设 Apple Foundation Models 一定可用。
+- GGUF 模型目录优先使用偏好设置指定的目录，其次为 `~/Library/Application Support/LiveSubtitle/models/`。仅在未指定目录且默认目录找不到 Qwen 模型时，回退查找旧版 `~/Library/Application Support/hex/models/`。
+- 动态库按偏好设置指定目录、App 的 `Contents/Frameworks/`、运行时 `TRANSCRIBE_LIB_DIR`、`~/Library/Application Support/LiveSubtitle/lib/` 的顺序查找。
+- 配置或升级 Qwen 时，先查 [README](README.md#2-可选启用-qwen3-asr--silero-vad-引擎) 的已验证版本和校验值。

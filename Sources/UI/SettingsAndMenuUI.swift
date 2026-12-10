@@ -189,12 +189,13 @@ struct MenuBarPopoverView: View {
                 if viewModel.audioSource == .specificApp {
                     HStack(spacing: 5) {
                         Picker("", selection: $viewModel.selectedAppBundleID) {
-                            if viewModel.capturableApps.isEmpty {
-                                Text("刷新应用列表").tag("")
-                            } else {
-                                ForEach(viewModel.capturableApps) { app in
-                                    Text(app.name).tag(app.bundleID)
-                                }
+                            Text("请选择应用").tag("")
+                            if !viewModel.selectedAppBundleID.isEmpty,
+                               !viewModel.capturableApps.contains(where: { $0.bundleID == viewModel.selectedAppBundleID }) {
+                                Text("所选应用未运行").tag(viewModel.selectedAppBundleID)
+                            }
+                            ForEach(viewModel.capturableApps) { app in
+                                Text(app.name).tag(app.bundleID)
                             }
                         }
                         .labelsHidden()
@@ -735,12 +736,13 @@ struct SettingsView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                         Picker("", selection: $viewModel.selectedAppBundleID) {
-                            if viewModel.capturableApps.isEmpty {
-                                Text("点击右侧刷新").tag("")
-                            } else {
-                                ForEach(viewModel.capturableApps) { app in
-                                    Text(app.name).tag(app.bundleID)
-                                }
+                            Text("请选择应用").tag("")
+                            if !viewModel.selectedAppBundleID.isEmpty,
+                               !viewModel.capturableApps.contains(where: { $0.bundleID == viewModel.selectedAppBundleID }) {
+                                Text("所选应用未运行").tag(viewModel.selectedAppBundleID)
+                            }
+                            ForEach(viewModel.capturableApps) { app in
+                                Text(app.name).tag(app.bundleID)
                             }
                         }
                         .labelsHidden()
@@ -907,9 +909,10 @@ struct SettingsView: View {
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("API 地址").font(.system(size: 10.5)).foregroundStyle(.secondary)
-                                TextField("localhost:8080/v1", text: $viewModel.llmBaseURL)
+                                TextField("localhost:8080/v1", text: $viewModel.llmBaseURLDraft)
                                     .textFieldStyle(.roundedBorder)
                                     .controlSize(.small)
+                                    .onSubmit { viewModel.applyLLMAddress() }
                             }
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("模型名称").font(.system(size: 10.5)).foregroundStyle(.secondary)
@@ -921,9 +924,21 @@ struct SettingsView: View {
                         }
 
                         HStack(spacing: 8) {
-                            SecureField("API 密钥（本地模型可留空）", text: $viewModel.llmAPIKey)
+                            SecureField("API 密钥（本地模型可留空）", text: Binding(
+                                get: { viewModel.hasUnappliedLLMAddress ? "" : viewModel.llmAPIKey },
+                                set: { viewModel.updateLLMAPIKey($0) }
+                            ))
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
+                                .disabled(viewModel.hasUnappliedLLMAddress)
+
+                            if viewModel.hasUnappliedLLMAddress {
+                                Button("应用地址") { viewModel.applyLLMAddress() }
+                                    .controlSize(.small)
+                            } else if viewModel.hasUnassignedLLMAPIKey && viewModel.llmAPIKey.isEmpty {
+                                Button("使用旧密钥") { viewModel.useUnassignedLLMAPIKey() }
+                                    .controlSize(.small)
+                            }
 
                             Button {
                                 viewModel.testLLMTranslation()
@@ -938,6 +953,15 @@ struct SettingsView: View {
                             .controlSize(.small)
                             .disabled(viewModel.isTestingLLM)
                         }
+
+                        if let error = viewModel.llmCredentialError {
+                            Text(error)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.red)
+                        }
+                        Text("翻译时会将字幕原文及最近两句原文和译文发送到此 API。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
 
                         HStack {
                             Toggle("混合加速：Apple 离线草稿预览 + LLM 定稿润色", isOn: $viewModel.llmHybridFastPreview)

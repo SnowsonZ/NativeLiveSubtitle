@@ -26,6 +26,7 @@ final class SubtitleViewModel: ObservableObject {
     @Published var sourceMode: SourceLanguageMode = .auto { didSet { saveSettings(); restartIfRunning() } }
     @Published var targetLanguage: AppLanguage = .zh {
         didSet {
+            if oldValue != targetLanguage { resetTranslationContext() }
             saveSettings()
             refreshTranslationConfiguration()
             if isRunning && sourceMode == .auto { restartIfRunning() }
@@ -39,11 +40,45 @@ final class SubtitleViewModel: ObservableObject {
     @Published var capturableApps: [CapturableApp] = []
 
     // MARK: Translation Engine Settings
-    @Published var translationEngine: TranslationEngineMode = .appleOffline { didSet { saveSettings() } }
-    @Published var llmBaseURL: String = LLMProviderPreset.llamaServerLocal.hostAndPath { didSet { saveSettings() } }
-    @Published var llmModel: String = LLMProviderPreset.llamaServerLocal.defaultModel { didSet { saveSettings() } }
-    @Published var llmAPIKey: String = "" { didSet { saveSettings() } }
-    @Published var llmHybridFastPreview: Bool = true { didSet { saveSettings() } }
+    @Published var translationEngine: TranslationEngineMode = .appleOffline {
+        didSet {
+            if oldValue != translationEngine { resetTranslationContext() }
+            saveSettings()
+        }
+    }
+    @Published private(set) var llmBaseURL: String = LLMProviderPreset.llamaServerLocal.hostAndPath {
+        didSet {
+            if !isLoadingSettings && LLMTranslationConfig.endpoint(for: oldValue) != llmEndpoint {
+                resetTranslationContext()
+                llmTestStatus = nil
+                loadLLMAPIKey()
+            }
+            saveSettings()
+        }
+    }
+    @Published var llmBaseURLDraft: String = LLMProviderPreset.llamaServerLocal.hostAndPath {
+        didSet {
+            if oldValue != llmBaseURLDraft {
+                resetTranslationContext()
+                llmTestStatus = nil
+            }
+        }
+    }
+    @Published var llmModel: String = LLMProviderPreset.llamaServerLocal.defaultModel {
+        didSet {
+            if oldValue != llmModel { resetTranslationContext() }
+            saveSettings()
+        }
+    }
+    @Published private(set) var llmAPIKey: String = ""
+    @Published private(set) var hasUnassignedLLMAPIKey = false
+    @Published private(set) var llmCredentialError: String?
+    @Published var llmHybridFastPreview: Bool = true {
+        didSet {
+            if oldValue != llmHybridFastPreview { resetTranslationContext() }
+            saveSettings()
+        }
+    }
     @Published var llmTestStatus: String?
     @Published var isTestingLLM: Bool = false
 
@@ -143,17 +178,22 @@ final class SubtitleViewModel: ObservableObject {
     private var confirmedHoldUntil: CFAbsoluteTime = 0
     private var confirmedClearTask: Task<Void, Never>?
     private var pendingConfirmedText: String?
+    private var confirmedLLMTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingVolatileTranslateTask: Task<Void, Never>?
     private var incompleteSentencePrefix: String = ""
     private var incompleteSentenceUpdatedAt: CFAbsoluteTime = 0
 
     private let llmTranslator = OpenAICompatibleTranslator()
+    private let llmCredentials = LLMCredentialStore()
+    private var llmContextID = UUID()
 
     // Core controllers & engines
     let overlayController = OverlayWindowController()
     private let hotkeyManager = GlobalHotkeyManager()
     private let silenceGate = SilenceSleepGate()
 
+    private var startupTask: Task<Void, Never>?
+    private var restartTask: Task<Void, Never>?
     private var qwenEngine: QwenASREngine?
     private var coreAudioTap: CoreAudioTapCapture?
     private var broadcaster: AudioBroadcaster?
@@ -273,7 +313,7 @@ final class SubtitleViewModel: ObservableObject {
         static let translationEngine = "NLS2.translationEngine"
         static let llmBaseURL = "NLS2.llmBaseURL"
         static let llmModel = "NLS2.llmModel"
-        static let llmAPIKey = "NLS2.llmAPIKey"
+        static let legacyLLMAPIKey = "NLS2.llmAPIKey"
         static let llmHybridFastPreview = "NLS2.llmHybridFastPreview"
         static let activePreset = "NLS2.activePreset"
         static let displayMode = "NLS2.displayMode"
@@ -316,9 +356,13 @@ final class SubtitleViewModel: ObservableObject {
         if let te = d.string(forKey: Keys.translationEngine), let mode = TranslationEngineMode(rawValue: te) {
             translationEngine = mode
         }
-        if let u = d.string(forKey: Keys.llmBaseURL), !u.isEmpty { llmBaseURL = u }
+        if let u = d.string(forKey: Keys.llmBaseURL) {
+            llmBaseURL = u
+            llmBaseURLDraft = u
+        }
         if let m = d.string(forKey: Keys.llmModel), !m.isEmpty { llmModel = m }
-        if let k = d.string(forKey: Keys.llmAPIKey) { llmAPIKey = k }
+        loadLLMAPIKey()
+        migrateLegacyLLMAPIKey(from: d)
         if d.object(forKey: Keys.llmHybridFastPreview) != nil { llmHybridFastPreview = d.bool(forKey: Keys.llmHybridFastPreview) }
 
         let qwenReady = QwenASREngine.isRuntimeReady(modelDir: localModelDirectory, libDir: localRuntimeLibDirectory)
@@ -394,7 +438,6 @@ final class SubtitleViewModel: ObservableObject {
         d.set(translationEngine.rawValue, forKey: Keys.translationEngine)
         d.set(llmBaseURL, forKey: Keys.llmBaseURL)
         d.set(llmModel, forKey: Keys.llmModel)
-        d.set(llmAPIKey, forKey: Keys.llmAPIKey)
         d.set(llmHybridFastPreview, forKey: Keys.llmHybridFastPreview)
         d.set(activePreset?.rawValue ?? "", forKey: Keys.activePreset)
         d.set(displayMode.rawValue, forKey: Keys.displayMode)
@@ -518,30 +561,118 @@ final class SubtitleViewModel: ObservableObject {
         localRuntimeLibDirectory = ""
     }
 
+    private var llmEndpoint: URL? { LLMTranslationConfig.endpoint(for: llmBaseURL) }
+
+    private var llmConfiguration: LLMTranslationConfig? {
+        llmEndpoint.map { LLMTranslationConfig(endpoint: $0, model: llmModel, apiKey: llmAPIKey) }
+    }
+
+    private var liveLLMConfiguration: LLMTranslationConfig? {
+        translationEngine == .openAICompatible && !hasUnappliedLLMAddress ? llmConfiguration : nil
+    }
+
+    var hasUnappliedLLMAddress: Bool { llmBaseURLDraft != llmBaseURL }
+
+    @discardableResult
+    func applyLLMAddress() -> Bool {
+        let address = llmBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard address.isEmpty || LLMTranslationConfig.endpoint(for: address) != nil else {
+            llmTestStatus = "❌ 请输入 HTTPS 地址或本机 HTTP 地址"
+            return false
+        }
+        llmBaseURL = address
+        llmBaseURLDraft = address
+        return true
+    }
+
+    private func loadLLMAPIKey() {
+        llmAPIKey = ""
+        llmCredentialError = nil
+        guard let endpoint = llmEndpoint else { return }
+        do {
+            llmAPIKey = try llmCredentials.load(for: endpoint.absoluteString) ?? ""
+        } catch {
+            llmCredentialError = "无法读取此 API 地址的钥匙串密钥"
+        }
+    }
+
+    private func migrateLegacyLLMAPIKey(from defaults: UserDefaults) {
+        do {
+            let account = LLMCredentialStore.unassignedAccount
+            if let legacyKey = defaults.string(forKey: Keys.legacyLLMAPIKey) {
+                if !legacyKey.isEmpty {
+                    try llmCredentials.save(legacyKey, for: account)
+                }
+                defaults.removeObject(forKey: Keys.legacyLLMAPIKey)
+            }
+            hasUnassignedLLMAPIKey = try llmCredentials.load(for: account) != nil
+        } catch {
+            llmCredentialError = "无法迁移旧版 API 密钥，请检查钥匙串权限后重启"
+        }
+    }
+
+    func updateLLMAPIKey(_ key: String) {
+        guard !hasUnappliedLLMAddress, let endpoint = llmEndpoint else {
+            llmCredentialError = "请先输入有效的 API 地址"
+            return
+        }
+        do {
+            try llmCredentials.save(key, for: endpoint.absoluteString)
+            llmAPIKey = key
+            resetTranslationContext()
+            llmCredentialError = nil
+        } catch {
+            llmCredentialError = "无法将密钥保存到钥匙串"
+        }
+    }
+
+    func useUnassignedLLMAPIKey() {
+        guard !hasUnappliedLLMAddress, let endpoint = llmEndpoint, llmAPIKey.isEmpty else { return }
+        let account = LLMCredentialStore.unassignedAccount
+        do {
+            if let key = try llmCredentials.load(for: account) {
+                try llmCredentials.save(key, for: endpoint.absoluteString)
+                llmAPIKey = key
+                resetTranslationContext()
+                try llmCredentials.save("", for: account)
+            }
+            hasUnassignedLLMAPIKey = false
+            llmCredentialError = nil
+        } catch {
+            llmCredentialError = "无法将旧密钥关联到此 API 地址"
+        }
+    }
+
     func applyLLMPreset(_ preset: LLMProviderPreset) {
         if !preset.hostAndPath.isEmpty {
             llmBaseURL = preset.hostAndPath
+            llmBaseURLDraft = preset.hostAndPath
         }
         llmModel = preset.defaultModel
         llmTestStatus = nil
     }
 
     func testLLMTranslation() {
-        guard !isTestingLLM else { return }
+        guard !isTestingLLM, applyLLMAddress() else { return }
+        guard let config = llmConfiguration else {
+            llmTestStatus = "❌ 请输入 HTTPS 地址或本机 HTTP 地址"
+            return
+        }
         isTestingLLM = true
         llmTestStatus = nil
-        let cfg = LLMTranslationConfig(baseURL: llmBaseURL, model: llmModel, apiKey: llmAPIKey)
         let target = targetLanguage
         let sample = target == .zh ? "That was a total game changer, honestly." : "这次优化把 GPU 占用直接降到了零。"
         let src: AppLanguage = target == .zh ? .en : .zh
         Task {
+            defer { self.isTestingLLM = false }
             do {
-                let res = try await llmTranslator.translate(text: sample, sourceLang: src, targetLang: target, config: cfg, recordHistory: false)
+                let res = try await llmTranslator.translate(text: sample, sourceLang: src, targetLang: target, config: config, recordHistory: false)
+                guard !self.hasUnappliedLLMAddress, config == self.llmConfiguration else { return }
                 self.llmTestStatus = String(format: "✅ %.0f ms · %@", res.latencyMs, res.text)
             } catch {
+                guard !self.hasUnappliedLLMAddress, config == self.llmConfiguration else { return }
                 self.llmTestStatus = "❌ \(error.localizedDescription)"
             }
-            self.isTestingLLM = false
         }
     }
 
@@ -636,30 +767,29 @@ final class SubtitleViewModel: ObservableObject {
     }
 
     func refreshCapturableApps() async {
-        let apps = await ScreenCaptureHelper.fetchCapturableApps()
-        self.capturableApps = apps
-        if selectedAppBundleID.isEmpty, let first = apps.first {
-            selectedAppBundleID = first.bundleID
-        }
+        capturableApps = await ScreenCaptureHelper.fetchCapturableApps()
     }
 
     // MARK: Start / Stop Pipeline
 
     func toggleRunning() {
-        if isRunning { stop() } else { start() }
+        if isRunning || restartTask != nil { stop() } else { start() }
     }
 
     func restartIfRunning() {
         guard isRunning else { return }
         stop()
-        Task {
+        restartTask = Task {
             try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
             self.start()
         }
     }
 
     func start() {
         guard !isRunning else { return }
+        restartTask?.cancel()
+        restartTask = nil
         errorMessage = nil
         isRunning = true
         isSleeping = false
@@ -679,29 +809,28 @@ final class SubtitleViewModel: ObservableObject {
         silenceGate.reset()
 
         statusText = "正在初始化原生语音引擎…"
-        Task {
+        startupTask = Task {
+            guard !Task.isCancelled else { return }
             await startPipeline()
+            if !Task.isCancelled { startupTask = nil }
         }
     }
 
     func stop() {
+        restartTask?.cancel()
+        restartTask = nil
+        startupTask?.cancel()
+        startupTask = nil
+        resetTranslationContext()
         isRunning = false
         isSleeping = false
         statusText = "已停止（按 ⌥⌘S 开始）"
 
-        volatileThrottleTask?.cancel()
-        volatileThrottleTask = nil
         confirmedClearTask?.cancel()
         confirmedClearTask = nil
         confirmedHoldUntil = 0
         incompleteSentencePrefix = ""
         incompleteSentenceUpdatedAt = 0
-        pendingVolatileTranslateTask?.cancel()
-        pendingVolatileTranslateTask = nil
-        queuedVolatileText = nil
-        queuedVolatileSourceLang = nil
-        lastTranslatedVolatileNorm = ""
-        isTranslatingVolatile = false
 
         if let tap = coreAudioTap {
             coreAudioTap = nil
@@ -733,6 +862,7 @@ final class SubtitleViewModel: ObservableObject {
         }
 
         if let stream = scStream {
+            scDelegate?.setForwarding(false)
             scStream = nil
             scDelegate = nil
             Task { try? await stream.stopCapture() }
@@ -764,9 +894,11 @@ final class SubtitleViewModel: ObservableObject {
 
             // Release unused reserved locales so we never hit the 5-locale limit.
             let currentlyReserved = await AssetInventory.reservedLocales
+            try Task.checkCancellation()
             for loc in currentlyReserved {
                 if !candidateSet.contains(loc.identifier(.bcp47)) {
                     await AssetInventory.release(reservedLocale: loc)
+                    try Task.checkCancellation()
                 }
             }
 
@@ -782,23 +914,30 @@ final class SubtitleViewModel: ObservableObject {
                     attributeOptions: [.transcriptionConfidence]
                 )
 
-                if let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber])
+                try Task.checkCancellation()
+                if let req = request {
                     statusText = "正在下载 \(lang.displayName) 语音资源…"
                     try await req.downloadAndInstall()
+                    try Task.checkCancellation()
                 }
 
                 let analyzer = SpeechAnalyzer(modules: [transcriber])
-                guard let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
-                    continue
-                }
+                let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+                try Task.checkCancellation()
+                guard let bestFormat = format else { continue }
                 let inputStream = broadcaster.register(targetFormat: bestFormat)
                 try await analyzer.start(inputSequence: inputStream)
+                if Task.isCancelled {
+                    try? await analyzer.finalizeAndFinishThroughEndOfInput()
+                    throw CancellationError()
+                }
                 self.analyzers.append(analyzer)
 
                 let task = Task { [weak self] in
                     do {
                         for try await result in transcriber.results {
-                            guard let self else { break }
+                            guard let self, !Task.isCancelled else { break }
                             let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !text.isEmpty else { continue }
                             let conf = LanguageScorer.weightedConfidence(from: result.text)
@@ -828,12 +967,14 @@ final class SubtitleViewModel: ObservableObject {
                 try await startMicrophoneCapture(broadcaster: broadcaster)
             }
 
+            try Task.checkCancellation()
             refreshPermissionStatus()
             statusText = audioSource == .specificApp ? "正在监听指定应用音频…" : "实时监听中…"
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = "启动失败：\(error.localizedDescription)"
-            statusText = "启动失败"
             stop()
+            statusText = "启动失败"
         }
     }
 
@@ -847,19 +988,18 @@ final class SubtitleViewModel: ObservableObject {
             try QwenASREngine(modelPath: modelPath, vadModelPath: vadPath, libraryDir: libDir, backend: backend)
         }.value
 
-        guard isRunning else {
+        guard !Task.isCancelled else {
             engine.stop()
-            return
+            throw CancellationError()
         }
 
-        engine.onResult = { [weak self] text, detectedLang, isFinal, latencyMs in
+        engine.onResult = { [weak self, weak engine] text, detectedLang, isFinal, latencyMs in
             Task { @MainActor in
-                self?.handleQwenASRResult(text: text, detectedLang: detectedLang, isFinal: isFinal, latencyMs: latencyMs)
+                guard let self, let engine, self.qwenEngine === engine else { return }
+                self.handleQwenASRResult(text: text, detectedLang: detectedLang, isFinal: isFinal, latencyMs: latencyMs)
             }
         }
         self.qwenEngine = engine
-        Task { await llmTranslator.resetContext() }
-
         if case .fixed(let lang) = sourceMode {
             detectedLanguage = lang
             activeSourceLang = lang
@@ -880,6 +1020,7 @@ final class SubtitleViewModel: ObservableObject {
             try await startMicrophoneCapture(broadcaster: nil, onAudioBuffer: directSink)
         }
 
+        try Task.checkCancellation()
         refreshPermissionStatus()
         let vadTag = engine.usingSileroVAD ? " + Silero VAD" : ""
         statusText = "Qwen3-ASR \(modeLabel)\(vadTag) 监听中…"
@@ -1080,13 +1221,25 @@ final class SubtitleViewModel: ObservableObject {
     }
 
     private func startSystemOrAppCapture(broadcaster: AudioBroadcaster?, onAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = nil) async throws {
+        let targetBundleID: String?
+        if audioSource == .specificApp {
+            guard !selectedAppBundleID.isEmpty else {
+                throw NSError(domain: "LiveSubtitle", code: -3, userInfo: [NSLocalizedDescriptionKey: "请选择要监听的应用"])
+            }
+            guard !NSRunningApplication.runningApplications(withBundleIdentifier: selectedAppBundleID).isEmpty else {
+                throw NSError(domain: "LiveSubtitle", code: -4, userInfo: [NSLocalizedDescriptionKey: "所选应用未运行"])
+            }
+            targetBundleID = selectedAppBundleID
+        } else {
+            targetBundleID = nil
+        }
+
         // Pure-audio Core Audio Process Taps (default when adaptiveContrast is off): zero video frames, zero purple screen-sharing icon.
         if !adaptiveContrast {
             let tap = CoreAudioTapCapture()
-            let targetBid: String? = (audioSource == .specificApp && !selectedAppBundleID.isEmpty) ? selectedAppBundleID : nil
             do {
                 try tap.start(
-                    targetBundleID: targetBid,
+                    targetBundleID: targetBundleID,
                     broadcaster: broadcaster,
                     onAudioBuffer: onAudioBuffer,
                     silenceGate: silenceGate
@@ -1100,19 +1253,18 @@ final class SubtitleViewModel: ObservableObject {
         }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        try Task.checkCancellation()
         guard let display = content.displays.first else {
             throw NSError(domain: "LiveSubtitle", code: -1, userInfo: [NSLocalizedDescriptionKey: "未检测到显示器"])
         }
 
         let filter: SCContentFilter
-        if audioSource == .specificApp,
-           !selectedAppBundleID.isEmpty,
-           let matchedApp = content.applications.first(where: { $0.bundleIdentifier == selectedAppBundleID }) {
+        if let targetBundleID {
+            guard let matchedApp = content.applications.first(where: { $0.bundleIdentifier == targetBundleID }) else {
+                throw NSError(domain: "LiveSubtitle", code: -4, userInfo: [NSLocalizedDescriptionKey: "屏幕录制无法访问所选应用"])
+            }
             filter = SCContentFilter(display: display, including: [matchedApp], exceptingWindows: [])
         } else {
-            if audioSource == .specificApp {
-                statusText = "所选应用未运行，已回退至系统声音"
-            }
             filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
         }
 
@@ -1139,16 +1291,15 @@ final class SubtitleViewModel: ObservableObject {
                     self.adaptiveLuma = self.adaptiveLuma * 0.65 + luma * 0.35
                 }
             },
-            onError: { [weak self] err in
+            onError: { [weak self] stream, err in
                 Task { @MainActor in
-                    self?.errorMessage = "音频流中断：\(err.localizedDescription)"
-                    self?.stop()
+                    guard let self, self.scStream === stream else { return }
+                    self.errorMessage = "音频流中断：\(err.localizedDescription)"
+                    self.stop()
                 }
             }
         )
         delegate.updateNormalizedSampleRect(lastOverlayNormalizedRect)
-        self.scDelegate = delegate
-
         let stream = SCStream(filter: filter, configuration: config, delegate: delegate)
         let audioQueue = DispatchQueue(label: "com.livesubtitle.audio", qos: .userInteractive)
         let lumaQueue = DispatchQueue(label: "com.livesubtitle.luma", qos: .utility)
@@ -1157,12 +1308,21 @@ final class SubtitleViewModel: ObservableObject {
         if adaptiveContrast {
             try stream.addStreamOutput(delegate, type: .screen, sampleHandlerQueue: lumaQueue)
         }
-        try await stream.startCapture()
+        self.scDelegate = delegate
         self.scStream = stream
+        do {
+            try await stream.startCapture()
+            try Task.checkCancellation()
+            delegate.setForwarding(true)
+        } catch {
+            if Task.isCancelled { try? await stream.stopCapture() }
+            throw error
+        }
     }
 
     private func startMicrophoneCapture(broadcaster: AudioBroadcaster?, onAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = nil) async throws {
         let granted = await AVCaptureDevice.requestAccess(for: .audio)
+        try Task.checkCancellation()
         refreshPermissionStatus()
         guard granted else {
             throw NSError(domain: "LiveSubtitle", code: -2, userInfo: [NSLocalizedDescriptionKey: "未授予麦克风权限"])
@@ -1278,6 +1438,22 @@ final class SubtitleViewModel: ObservableObject {
 
     // MARK: Translation Session Management (Direct Installed Session + Zero-Delay Coalescing)
 
+    private func resetTranslationContext() {
+        llmContextID = UUID()
+        for task in confirmedLLMTasks.values { task.cancel() }
+        confirmedLLMTasks.removeAll()
+        volatileThrottleTask?.cancel()
+        volatileThrottleTask = nil
+        pendingVolatileTranslateTask?.cancel()
+        pendingVolatileTranslateTask = nil
+        queuedVolatileText = nil
+        queuedVolatileSourceLang = nil
+        lastTranslatedVolatileNorm = ""
+        isTranslatingVolatile = false
+        pendingConfirmedText = nil
+        translationConfig = nil
+    }
+
     private func sessionFor(source: AppLanguage, target: AppLanguage) -> TranslationSession {
         let key = "\(source.rawValue)->\(target.rawValue)"
         if let cached = directSessionCache[key] {
@@ -1305,13 +1481,17 @@ final class SubtitleViewModel: ObservableObject {
     }
 
     func attachTranslationSession(_ session: TranslationSession) async {
+        guard isRunning else { return }
+        let contextID = llmContextID
         self.translationSession = session
         do {
             try await session.prepareTranslation()
         } catch {
             // Ignore
         }
-        if let pendingC = pendingConfirmedText, !pendingC.isEmpty, let src = detectedLanguage {
+        guard isRunning, !Task.isCancelled, contextID == llmContextID else { return }
+        if let pendingC = pendingConfirmedText, !pendingC.isEmpty, liveLLMConfiguration == nil,
+           let src = detectedLanguage {
             pendingConfirmedText = nil
             translateConfirmed(text: pendingC, sourceLang: src)
         } else if let queuedV = queuedVolatileText, !queuedV.isEmpty, let src = detectedLanguage {
@@ -1334,9 +1514,10 @@ final class SubtitleViewModel: ObservableObject {
         isTranslatingVolatile = false
 
         let norm = normalizedForDedup(text)
-        let useLLMForConfirmed = (translationEngine == .openAICompatible && !llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let config = liveLLMConfiguration
+        let contextID = llmContextID
 
-        if !useLLMForConfirmed && !norm.isEmpty && norm == lastTranslatedVolatileNorm && !volatileTranslatedText.isEmpty {
+        if config == nil && !norm.isEmpty && norm == lastTranslatedVolatileNorm && !volatileTranslatedText.isEmpty {
             confirmedTranslatedText = volatileTranslatedText
             volatileTranslatedText = ""
             lastTranslatedVolatileNorm = ""
@@ -1345,18 +1526,20 @@ final class SubtitleViewModel: ObservableObject {
         }
         lastTranslatedVolatileNorm = ""
 
-        if useLLMForConfirmed {
+        if let config {
             if !volatileTranslatedText.isEmpty {
                 confirmedTranslatedText = volatileTranslatedText
                 volatileTranslatedText = ""
                 overlayController.adjustHeightIfNeeded()
             }
-            let cfg = LLMTranslationConfig(baseURL: llmBaseURL, model: llmModel, apiKey: llmAPIKey)
             let target = targetLanguage
-            Task {
+            let requestID = UUID()
+            confirmedLLMTasks[requestID] = Task {
+                defer { self.confirmedLLMTasks.removeValue(forKey: requestID) }
+                guard !Task.isCancelled, self.isRunning, contextID == self.llmContextID else { return }
                 do {
-                    let res = try await llmTranslator.translate(text: text, sourceLang: sourceLang, targetLang: target, config: cfg, recordHistory: true)
-                    guard self.isRunning else { return }
+                    let res = try await llmTranslator.translate(text: text, sourceLang: sourceLang, targetLang: target, config: config, contextID: contextID, recordHistory: true)
+                    guard self.isRunning, contextID == self.llmContextID else { return }
                     if !res.text.isEmpty {
                         self.confirmedTranslatedText = res.text
                         self.volatileTranslatedText = ""
@@ -1364,8 +1547,9 @@ final class SubtitleViewModel: ObservableObject {
                         self.overlayController.adjustHeightIfNeeded()
                     }
                 } catch {
+                    guard self.isRunning, contextID == self.llmContextID else { return }
                     let session = self.sessionFor(source: sourceLang, target: target)
-                    if let fallback = try? await session.translate(text), self.isRunning {
+                    if let fallback = try? await session.translate(text), self.isRunning, contextID == self.llmContextID {
                         self.confirmedTranslatedText = fallback.targetText
                         self.volatileTranslatedText = ""
                         self.overlayController.adjustHeightIfNeeded()
@@ -1378,14 +1562,16 @@ final class SubtitleViewModel: ObservableObject {
         let session = sessionFor(source: sourceLang, target: targetLanguage)
         self.translationSession = session
         Task {
+            guard self.isRunning, contextID == self.llmContextID else { return }
             do {
                 let response = try await session.translate(text)
-                guard self.isRunning else { return }
+                guard self.isRunning, contextID == self.llmContextID else { return }
                 self.confirmedTranslatedText = response.targetText
                 self.volatileTranslatedText = ""
                 self.errorMessage = nil
                 self.overlayController.adjustHeightIfNeeded()
             } catch {
+                guard self.isRunning, contextID == self.llmContextID else { return }
                 self.pendingConfirmedText = text
                 self.translationConfig = TranslationSession.Configuration(
                     source: sourceLang.translationLanguage,
@@ -1406,7 +1592,7 @@ final class SubtitleViewModel: ObservableObject {
         if isTranslatingVolatile { return }
 
         // Ultra-responsive volatile translation cadence: 60ms for Apple offline NMT, 250ms for non-hybrid LLM
-        let useLLMVolatile = (translationEngine == .openAICompatible && !llmHybridFastPreview && !llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let useLLMVolatile = !llmHybridFastPreview && liveLLMConfiguration != nil
         let minInterval: CFAbsoluteTime = useLLMVolatile ? 0.25 : 0.06
         let elapsed = CFAbsoluteTimeGetCurrent() - lastVolatileTranslateDispatchTime
         if elapsed < minInterval {
@@ -1432,21 +1618,21 @@ final class SubtitleViewModel: ObservableObject {
         let initialNorm = normalizedForDedup(initialText)
         guard !initialNorm.isEmpty, initialNorm != lastTranslatedVolatileNorm else { return }
 
+        let contextID = llmContextID
         isTranslatingVolatile = true
         pendingVolatileTranslateTask = Task {
             var currentText = initialText
             var currentLang = initialLang
-            while !Task.isCancelled && self.isRunning {
+            while !Task.isCancelled && self.isRunning && contextID == self.llmContextID {
                 let norm = self.normalizedForDedup(currentText)
                 if norm.isEmpty || norm == self.lastTranslatedVolatileNorm {
                     break
                 }
                 self.lastVolatileTranslateDispatchTime = CFAbsoluteTimeGetCurrent()
-                let useLLMForVolatile = (self.translationEngine == .openAICompatible && !self.llmHybridFastPreview && !self.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if useLLMForVolatile {
-                    let cfg = LLMTranslationConfig(baseURL: self.llmBaseURL, model: self.llmModel, apiKey: self.llmAPIKey)
-                    if let res = try? await self.llmTranslator.translate(text: currentText, sourceLang: currentLang, targetLang: self.targetLanguage, config: cfg, recordHistory: false),
-                       !Task.isCancelled, self.isRunning, !res.text.isEmpty {
+                let config = self.llmHybridFastPreview ? nil : self.liveLLMConfiguration
+                if let config {
+                    if let res = try? await self.llmTranslator.translate(text: currentText, sourceLang: currentLang, targetLang: self.targetLanguage, config: config, contextID: contextID, recordHistory: false),
+                       !Task.isCancelled, self.isRunning, contextID == self.llmContextID, !res.text.isEmpty {
                         self.lastTranslatedVolatileNorm = norm
                         self.volatileTranslatedText = res.text
                         self.errorMessage = nil
@@ -1457,12 +1643,13 @@ final class SubtitleViewModel: ObservableObject {
                     self.translationSession = session
                     do {
                         let response = try await session.translate(currentText)
-                        guard !Task.isCancelled, self.isRunning else { break }
+                        guard !Task.isCancelled, self.isRunning, contextID == self.llmContextID else { break }
                         self.lastTranslatedVolatileNorm = norm
                         self.volatileTranslatedText = response.targetText
                         self.errorMessage = nil
                         self.overlayController.adjustHeightIfNeeded()
                     } catch {
+                        guard !Task.isCancelled, self.isRunning, contextID == self.llmContextID else { break }
                         if self.translationConfig == nil {
                             self.translationConfig = TranslationSession.Configuration(
                                 source: currentLang.translationLanguage,
@@ -1472,10 +1659,11 @@ final class SubtitleViewModel: ObservableObject {
                     }
                 }
 
+                guard !Task.isCancelled, self.isRunning, contextID == self.llmContextID else { break }
                 if let next = self.queuedVolatileText, let nextLang = self.queuedVolatileSourceLang {
                     self.queuedVolatileText = nil
                     self.queuedVolatileSourceLang = nil
-                    let loopInterval: CFAbsoluteTime = useLLMForVolatile ? 0.25 : 0.06
+                    let loopInterval: CFAbsoluteTime = config == nil ? 0.06 : 0.25
                     let sinceLast = CFAbsoluteTimeGetCurrent() - self.lastVolatileTranslateDispatchTime
                     if sinceLast < loopInterval {
                         try? await Task.sleep(nanoseconds: UInt64((loopInterval - sinceLast) * 1_000_000_000))
@@ -1489,7 +1677,9 @@ final class SubtitleViewModel: ObservableObject {
                     break
                 }
             }
-            self.isTranslatingVolatile = false
+            if !Task.isCancelled, contextID == self.llmContextID {
+                self.isTranslatingVolatile = false
+            }
         }
     }
 

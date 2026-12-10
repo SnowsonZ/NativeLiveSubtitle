@@ -11,8 +11,10 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RES_DIR="$CONTENTS_DIR/Resources"
 FW_DIR="$CONTENTS_DIR/Frameworks"
 TRANSCRIBE_LIB_DIR="${TRANSCRIBE_LIB_DIR:-$HOME/Library/Application Support/LiveSubtitle/lib}"
+SIGN_ID="${SIGN_ID:--}"
 
 echo "==> [1/6] 编译 Swift 源码 (v2.4 Ultra-Low-Latency VAD-Metal + 悬浮控制栏)..."
+rm -f "$BUILD_DIR/$APP_NAME.zip"
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR" "$FW_DIR"
 
@@ -40,14 +42,37 @@ swiftc \
   -framework CoreVideo \
   -framework NaturalLanguage \
   -framework Carbon \
+  -framework Security \
   -o "$MACOS_DIR/$APP_NAME"
 
 echo "==> [2/6] 嵌入 libtranscribe 动态库..."
-if [[ -d "$TRANSCRIBE_LIB_DIR" ]]; then
-  cp "$TRANSCRIBE_LIB_DIR"/*.dylib "$FW_DIR/"
-  echo "    已嵌入 $(ls "$FW_DIR"/*.dylib | wc -l | tr -d ' ') 个 GGML/transcribe 动态库至 Contents/Frameworks/"
+cp "$ROOT_DIR/LICENSE" "$RES_DIR/LICENSE"
+if [[ -f "$TRANSCRIBE_LIB_DIR/libtranscribe.dylib" ]]; then
+  dylibs=(libtranscribe.dylib libggml.dylib libggml-base.dylib libggml-cpu.dylib libggml-metal.dylib)
+  notices=(LICENSE ggml/LICENSE src/third_party/miniz/LICENSE src/third_party/silero_vad/LICENSE)
+  for dylib in "${dylibs[@]}"; do
+    if [[ ! -s "$TRANSCRIBE_LIB_DIR/$dylib" ]]; then
+      echo "缺少 ${dylib}，请使用完整的 transcribe.cpp macOS arm64 Metal 发布包。" >&2
+      exit 1
+    fi
+  done
+  for notice in "${notices[@]}"; do
+    if [[ ! -s "$TRANSCRIBE_LIB_DIR/licenses/$notice" ]]; then
+      echo "缺少 licenses/${notice}，请保留 transcribe.cpp 发布包中的许可证文件。" >&2
+      exit 1
+    fi
+  done
+  for dylib in "${dylibs[@]}"; do
+    cp "$TRANSCRIBE_LIB_DIR/$dylib" "$FW_DIR/"
+  done
+  for notice in "${notices[@]}"; do
+    destination="$RES_DIR/ThirdPartyLicenses/transcribe.cpp/$notice"
+    mkdir -p "$(dirname "$destination")"
+    cp "$TRANSCRIBE_LIB_DIR/licenses/$notice" "$destination"
+  done
+  echo "    已嵌入 ${#dylibs[@]} 个动态库及第三方许可证。"
 else
-  echo "    警告: 未找到 $TRANSCRIBE_LIB_DIR，Qwen3-ASR 引擎将不可用。"
+  echo "    ${TRANSCRIBE_LIB_DIR} 中没有 libtranscribe.dylib，跳过内置 Qwen3-ASR 动态库。"
 fi
 
 echo "==> [3/6] 准备应用图标 Resources/AppIcon.icns..."
@@ -122,7 +147,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>用于本机离线实时语音转字幕与语种识别。</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>仅在开启“画面明暗自适应对比度”时用于采样字幕区域画面亮度。</string>
+    <string>在开启画面明暗自适应时采样亮度，或在纯音频捕获不可用时通过 ScreenCaptureKit 捕获音频。</string>
 </dict>
 </plist>
 PLIST
@@ -130,24 +155,18 @@ PLIST
 plutil -lint "$CONTENTS_DIR/Info.plist"
 
 echo "==> [5/6] Signing embedded Frameworks & app bundle..."
-SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/1\)/{print $2; exit}')"
-if [[ -n "$SIGN_ID" ]]; then
-  echo "    Using detected signing identity: $SIGN_ID"
-  for dylib in "$FW_DIR"/*.dylib; do
-    [[ -f "$dylib" ]] && codesign --force --options runtime --sign "$SIGN_ID" "$dylib"
-  done
-  codesign --force --deep --options runtime --sign "$SIGN_ID" "$APP_DIR"
-else
-  echo "    No local signing identity found; using ad-hoc signature (-)."
-  for dylib in "$FW_DIR"/*.dylib; do
-    [[ -f "$dylib" ]] && codesign --force --sign - "$dylib"
-  done
-  codesign --force --deep --sign - "$APP_DIR"
+sign_options=(--force --sign "$SIGN_ID")
+if [[ "$SIGN_ID" != "-" ]]; then
+  sign_options+=(--options runtime --timestamp)
 fi
+for dylib in "$FW_DIR"/*.dylib; do
+  [[ -f "$dylib" ]] || continue
+  codesign "${sign_options[@]}" "$dylib"
+done
+codesign "${sign_options[@]}" --entitlements "$ROOT_DIR/scripts/LiveSubtitle.entitlements" "$APP_DIR"
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 echo "==> [6/6] 打包分发产物至 build/LiveSubtitle.zip..."
-rm -f "$BUILD_DIR/$APP_NAME.zip"
 (cd "$BUILD_DIR" && ditto -c -k --sequesterRsrc --keepParent "$APP_NAME.app" "$APP_NAME.zip")
 
 ls -lh "$BUILD_DIR/$APP_NAME.zip" "$MACOS_DIR/$APP_NAME" "$FW_DIR"

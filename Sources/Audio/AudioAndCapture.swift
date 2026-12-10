@@ -441,9 +441,11 @@ final class SystemAudioAndLumaDelegate: NSObject, SCStreamOutput, SCStreamDelega
     private let broadcaster: AudioBroadcaster?
     private let onAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
     private let silenceGate: SilenceSleepGate
-    private let onError: @Sendable (Error) -> Void
+    private let onError: @Sendable (SCStream, Error) -> Void
     private let onLumaUpdate: @Sendable (Double) -> Void
 
+    private let forwardingLock = NSLock()
+    private var isForwarding = false
     private let rectLock = NSLock()
     /// Normalized rect (0...1, top-left origin) matching the subtitle panel's position on screen.
     private var _normalizedSampleRect: CGRect = CGRect(x: 0.20, y: 0.78, width: 0.60, height: 0.14)
@@ -454,13 +456,17 @@ final class SystemAudioAndLumaDelegate: NSObject, SCStreamOutput, SCStreamDelega
         onAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = nil,
         silenceGate: SilenceSleepGate,
         onLumaUpdate: @escaping @Sendable (Double) -> Void,
-        onError: @escaping @Sendable (Error) -> Void
+        onError: @escaping @Sendable (SCStream, Error) -> Void
     ) {
         self.broadcaster = broadcaster
         self.onAudioBuffer = onAudioBuffer
         self.silenceGate = silenceGate
         self.onLumaUpdate = onLumaUpdate
         self.onError = onError
+    }
+
+    func setForwarding(_ enabled: Bool) {
+        forwardingLock.withLock { isForwarding = enabled }
     }
 
     func updateNormalizedSampleRect(_ rect: CGRect) {
@@ -474,12 +480,13 @@ final class SystemAudioAndLumaDelegate: NSObject, SCStreamOutput, SCStreamDelega
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard sampleBuffer.isValid else { return }
+        guard sampleBuffer.isValid, forwardingLock.withLock({ isForwarding }) else { return }
 
         switch type {
         case .audio:
             guard let pcmBuffer = Self.makePCMBuffer(from: sampleBuffer) else { return }
-            if silenceGate.shouldForward(buffer: pcmBuffer) {
+            forwardingLock.withLock {
+                guard isForwarding, silenceGate.shouldForward(buffer: pcmBuffer) else { return }
                 if let direct = onAudioBuffer {
                     direct(pcmBuffer)
                 } else {
@@ -501,7 +508,7 @@ final class SystemAudioAndLumaDelegate: NSObject, SCStreamOutput, SCStreamDelega
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        onError(error)
+        onError(stream, error)
     }
 
     private static func makePCMBuffer(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
