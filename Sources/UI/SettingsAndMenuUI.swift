@@ -668,11 +668,16 @@ struct SettingsView: View {
     private var engineAndTranslationPage: some View {
         VStack(alignment: .leading, spacing: 13) {
             pageHeader(title: "引擎与翻译", subtitle: "语言路由、语音识别与译文后端") {
-                let asrOK = QwenASREngine.isModelAvailable()
-                let vadOK = QwenASREngine.isVADAvailable()
+                let ready = viewModel.isQwenRuntimeReady
+                let vadOK = viewModel.isQwenVADAvailable
+                let badgeText: String = {
+                    if ready { return vadOK ? "Qwen3 + VAD 就绪" : "Qwen3 就绪" }
+                    if !viewModel.isQwenLibraryAvailable { return "缺少动态库 · Apple 引擎" }
+                    return "未选模型 · Apple 引擎"
+                }()
                 HStack(spacing: 5) {
-                    Circle().fill(asrOK ? Color.green : Color.orange).frame(width: 6, height: 6)
-                    Text(asrOK ? (vadOK ? "Qwen3 + VAD 就绪" : "Qwen3 就绪") : "仅 Apple 引擎")
+                    Circle().fill(ready ? Color.green : Color.orange).frame(width: 6, height: 6)
+                    Text(badgeText)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -759,7 +764,7 @@ struct SettingsView: View {
                 HStack(spacing: 10) {
                     ForEach(ASREngineMode.allCases) { mode in
                         let selected = viewModel.asrEngine == mode
-                        let qwenMissing = (mode == .qwen3CPU || mode == .qwen3Metal) && !QwenASREngine.isModelAvailable()
+                        let qwenMissing = (mode == .qwen3CPU || mode == .qwen3Metal) && !viewModel.isQwenRuntimeReady
                         Button {
                             if !qwenMissing { viewModel.asrEngine = mode }
                         } label: {
@@ -806,6 +811,61 @@ struct SettingsView: View {
                         .opacity(qwenMissing ? 0.45 : 1.0)
                     }
                 }
+            }
+
+            // Local Offline Resource Paths (Models & Runtime Dylibs)
+            bentoCard(title: "本地离线资源（Qwen3-ASR 可选）") {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(viewModel.isQwenModelAvailable ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text("模型目录")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(width: 56, alignment: .leading)
+                    Text(viewModel.effectiveModelsDirectoryDisplay)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if !viewModel.localModelDirectory.isEmpty {
+                        Button("重置") { viewModel.resetLocalModelDirectory() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("选择…") { viewModel.chooseLocalModelDirectory() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+                .padding(.vertical, 7)
+
+                hairlineDivider
+
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(viewModel.isQwenLibraryAvailable ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text("动态库")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(width: 56, alignment: .leading)
+                    Text(viewModel.effectiveRuntimeLibDisplay)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if !viewModel.localRuntimeLibDirectory.isEmpty {
+                        Button("重置") { viewModel.resetLocalRuntimeLibDirectory() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("选择…") { viewModel.chooseLocalRuntimeLibDirectory() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+                .padding(.vertical, 7)
             }
 
             // Translation Engine Card

@@ -31,7 +31,9 @@ final class SubtitleViewModel: ObservableObject {
             if isRunning && sourceMode == .auto { restartIfRunning() }
         }
     }
-    @Published var asrEngine: ASREngineMode = QwenASREngine.isModelAvailable() ? .qwen3Metal : .appleNative { didSet { saveSettings(); restartIfRunning() } }
+    @Published var asrEngine: ASREngineMode = QwenASREngine.isRuntimeReady() ? .qwen3Metal : .appleNative { didSet { saveSettings(); restartIfRunning() } }
+    @Published var localModelDirectory: String = "" { didSet { saveSettings(); restartIfRunning() } }
+    @Published var localRuntimeLibDirectory: String = "" { didSet { saveSettings(); restartIfRunning() } }
     @Published var audioSource: AudioSourceMode = .systemAudio { didSet { saveSettings(); restartIfRunning() } }
     @Published var selectedAppBundleID: String = "" { didSet { saveSettings(); if audioSource == .specificApp { restartIfRunning() } } }
     @Published var capturableApps: [CapturableApp] = []
@@ -264,6 +266,8 @@ final class SubtitleViewModel: ObservableObject {
         static let sourceMode = "NLS2.sourceMode"
         static let targetLanguage = "NLS2.targetLanguage"
         static let asrEngine = "NLS2.asrEngine"
+        static let localModelDirectory = "NLS2.localModelDirectory"
+        static let localRuntimeLibDirectory = "NLS2.localRuntimeLibDirectory"
         static let audioSource = "NLS2.audioSource"
         static let selectedAppBundleID = "NLS2.selectedAppBundleID"
         static let translationEngine = "NLS2.translationEngine"
@@ -301,6 +305,8 @@ final class SubtitleViewModel: ObservableObject {
         if let tl = d.string(forKey: Keys.targetLanguage), let lang = AppLanguage(rawValue: tl) {
             targetLanguage = lang
         }
+        if let md = d.string(forKey: Keys.localModelDirectory) { localModelDirectory = md }
+        if let ld = d.string(forKey: Keys.localRuntimeLibDirectory) { localRuntimeLibDirectory = ld }
         if let asrc = d.string(forKey: Keys.audioSource), let mode = AudioSourceMode(rawValue: asrc) {
             audioSource = mode
         }
@@ -315,13 +321,14 @@ final class SubtitleViewModel: ObservableObject {
         if let k = d.string(forKey: Keys.llmAPIKey) { llmAPIKey = k }
         if d.object(forKey: Keys.llmHybridFastPreview) != nil { llmHybridFastPreview = d.bool(forKey: Keys.llmHybridFastPreview) }
 
+        let qwenReady = QwenASREngine.isRuntimeReady(modelDir: localModelDirectory, libDir: localRuntimeLibDirectory)
         if savedSchema >= 230 {
             if savedSchema >= 240, let eng = d.string(forKey: Keys.asrEngine), let mode = ASREngineMode(rawValue: eng) {
                 let needsQwen = (mode == .qwen3CPU || mode == .qwen3Metal)
-                asrEngine = (needsQwen && !QwenASREngine.isModelAvailable()) ? .appleNative : mode
+                asrEngine = (needsQwen && !qwenReady) ? .appleNative : mode
             } else {
                 // v2.4 upgrade: switch default ASR to ultra-low-latency VAD-gated Metal while preserving user appearance settings
-                asrEngine = QwenASREngine.isModelAvailable() ? .qwen3Metal : .appleNative
+                asrEngine = qwenReady ? .qwen3Metal : .appleNative
             }
             if let pr = d.string(forKey: Keys.activePreset) {
                 activePreset = ScenePreset(rawValue: pr)
@@ -355,7 +362,7 @@ final class SubtitleViewModel: ObservableObject {
             if savedSchema < 241 { saveSettings() }
         } else {
             // Fresh install migration to v2.4.1 defaults & VAD-gated Metal Qwen3-ASR engine
-            asrEngine = QwenASREngine.isModelAvailable() ? .qwen3Metal : .appleNative
+            asrEngine = qwenReady ? .qwen3Metal : .appleNative
             subtitleFont = .system
             fontSize = 16
             maxSubtitleWidth = 400
@@ -380,6 +387,8 @@ final class SubtitleViewModel: ObservableObject {
         d.set(sourceMode.id, forKey: Keys.sourceMode)
         d.set(targetLanguage.rawValue, forKey: Keys.targetLanguage)
         d.set(asrEngine.rawValue, forKey: Keys.asrEngine)
+        d.set(localModelDirectory, forKey: Keys.localModelDirectory)
+        d.set(localRuntimeLibDirectory, forKey: Keys.localRuntimeLibDirectory)
         d.set(audioSource.rawValue, forKey: Keys.audioSource)
         d.set(selectedAppBundleID, forKey: Keys.selectedAppBundleID)
         d.set(translationEngine.rawValue, forKey: Keys.translationEngine)
@@ -427,6 +436,86 @@ final class SubtitleViewModel: ObservableObject {
 
     func cycleDisplayMode() {
         displayMode = displayMode.next()
+    }
+
+    // MARK: Local Offline Resource Selection
+
+    var isQwenModelAvailable: Bool {
+        QwenASREngine.isModelAvailable(customDir: localModelDirectory)
+    }
+
+    var isQwenVADAvailable: Bool {
+        QwenASREngine.isVADAvailable(customDir: localModelDirectory)
+    }
+
+    var isQwenLibraryAvailable: Bool {
+        QwenASREngine.isLibraryAvailable(customDir: localRuntimeLibDirectory)
+    }
+
+    var isQwenRuntimeReady: Bool {
+        isQwenModelAvailable && isQwenLibraryAvailable
+    }
+
+    var effectiveModelsDirectoryDisplay: String {
+        let path = QwenASREngine.effectiveModelsDirectory(customDir: localModelDirectory)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+    }
+
+    var effectiveRuntimeLibDisplay: String {
+        if let resolved = QwenASREngine.resolveLibraryDirectory(customDir: localRuntimeLibDirectory) {
+            if let fw = Bundle.main.privateFrameworksPath, resolved == fw {
+                return "应用内置 Frameworks（已就绪）"
+            }
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            return resolved.hasPrefix(home) ? "~" + resolved.dropFirst(home.count) : resolved
+        }
+        if !localRuntimeLibDirectory.isEmpty {
+            return localRuntimeLibDirectory
+        }
+        return "未检测到 libtranscribe.dylib"
+    }
+
+    func chooseLocalModelDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地 GGUF 模型目录"
+        panel.message = "请选择包含 Qwen3-ASR 与 Silero VAD (.gguf) 模型的文件夹"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: QwenASREngine.effectiveModelsDirectory(customDir: localModelDirectory))
+        if panel.runModal() == .OK, let url = panel.url {
+            localModelDirectory = url.path
+            if !isQwenRuntimeReady && (asrEngine == .qwen3Metal || asrEngine == .qwen3CPU) {
+                asrEngine = .appleNative
+            }
+        }
+    }
+
+    func resetLocalModelDirectory() {
+        localModelDirectory = ""
+    }
+
+    func chooseLocalRuntimeLibDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 libtranscribe 动态库目录"
+        panel.message = "请选择包含 libtranscribe.dylib 与 libggml*.dylib 的文件夹"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if let current = QwenASREngine.resolveLibraryDirectory(customDir: localRuntimeLibDirectory) {
+            panel.directoryURL = URL(fileURLWithPath: current)
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            localRuntimeLibDirectory = url.path
+            if !isQwenRuntimeReady && (asrEngine == .qwen3Metal || asrEngine == .qwen3CPU) {
+                asrEngine = .appleNative
+            }
+        }
+    }
+
+    func resetLocalRuntimeLibDirectory() {
+        localRuntimeLibDirectory = ""
     }
 
     func applyLLMPreset(_ preset: LLMProviderPreset) {
@@ -665,7 +754,7 @@ final class SubtitleViewModel: ObservableObject {
 
     private func startPipeline() async {
         do {
-            if (asrEngine == .qwen3CPU || asrEngine == .qwen3Metal) && QwenASREngine.isModelAvailable() {
+            if (asrEngine == .qwen3CPU || asrEngine == .qwen3Metal) && isQwenRuntimeReady {
                 let backend: QwenASREngine.ComputeBackend = (asrEngine == .qwen3CPU) ? .cpuStrict : .metalAuto
                 try await startQwenPipeline(backend: backend)
                 return
@@ -751,9 +840,11 @@ final class SubtitleViewModel: ObservableObject {
     private func startQwenPipeline(backend: QwenASREngine.ComputeBackend) async throws {
         let modeLabel = (backend == .cpuStrict) ? "零 GPU (CPU/AMX)" : "极速 Metal (VAD 门控)"
         statusText = "正在加载本地 Qwen3-ASR \(modeLabel) 模型…"
-        let modelPath = QwenASREngine.defaultModelPath
+        let modelPath = QwenASREngine.resolveModelPath(customDir: localModelDirectory)
+        let vadPath = QwenASREngine.resolveVADModelPath(customDir: localModelDirectory)
+        let libDir = localRuntimeLibDirectory.isEmpty ? nil : localRuntimeLibDirectory
         let engine = try await Task.detached(priority: .userInitiated) {
-            try QwenASREngine(modelPath: modelPath, backend: backend)
+            try QwenASREngine(modelPath: modelPath, vadModelPath: vadPath, libraryDir: libDir, backend: backend)
         }.value
 
         guard isRunning else {
@@ -1421,377 +1512,6 @@ final class SubtitleViewModel: ObservableObject {
         }
     }
 }
-
-// MARK: - Removed Legacy UI (Moved to SettingsAndMenuUI.swift)
-#if false
-struct LegacyMenuBarPopoverView: View {
-    @ObservedObject var viewModel: SubtitleViewModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Header & Primary Start/Stop
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(viewModel.isRunning ? (viewModel.isSleeping ? Color.orange : Color.green) : Color.secondary.opacity(0.4))
-                            .frame(width: 8, height: 8)
-                        Text("LiveSubtitle")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    Text(viewModel.statusText)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Button {
-                    viewModel.toggleRunning()
-                } label: {
-                    Label(viewModel.isRunning ? "停止" : "开始", systemImage: viewModel.isRunning ? "stop.fill" : "play.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(viewModel.isRunning ? .red : .accentColor)
-                .controlSize(.small)
-            }
-
-            if let err = viewModel.errorMessage {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
-
-            // One-Click Scene Presets
-            VStack(alignment: .leading, spacing: 6) {
-                Text("场景预设")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 6) {
-                    ForEach(ScenePreset.allCases) { preset in
-                        Button {
-                            viewModel.applyPreset(preset)
-                        } label: {
-                            Text(preset.rawValue)
-                                .font(.system(size: 11, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(viewModel.activePreset == preset ? .accentColor : .secondary)
-                        .controlSize(.small)
-                    }
-                }
-            }
-
-            // Language Pair
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("源语言")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .leading)
-                    Picker("", selection: $viewModel.sourceMode) {
-                        ForEach(SourceLanguageMode.allChoices) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
-
-                HStack {
-                    Text("目标语")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .leading)
-                    Picker("", selection: $viewModel.targetLanguage) {
-                        ForEach(AppLanguage.allCases) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
-            }
-
-            // Audio Source + Per-App Picker
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("音频源")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .leading)
-                    Picker("", selection: $viewModel.audioSource) {
-                        ForEach(AudioSourceMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
-
-                if viewModel.audioSource == .specificApp {
-                    HStack(spacing: 6) {
-                        Picker("应用", selection: $viewModel.selectedAppBundleID) {
-                            if viewModel.capturableApps.isEmpty {
-                                Text("点击右侧刷新应用列表").tag("")
-                            } else {
-                                ForEach(viewModel.capturableApps) { app in
-                                    Text(app.name).tag(app.bundleID)
-                                }
-                            }
-                        }
-                        .labelsHidden()
-                        .controlSize(.small)
-
-                        Button {
-                            Task { await viewModel.refreshCapturableApps() }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("刷新正在运行的应用")
-                    }
-                }
-            }
-
-            Divider()
-
-            // Quick Toggles
-            VStack(spacing: 6) {
-                Toggle("显示双语原文 (⌥⌘B)", isOn: $viewModel.showSourceText)
-                Toggle("显示字幕条 (⌥⌘H)", isOn: $viewModel.isOverlayVisible)
-                Toggle("鼠标穿透（按住 ⌘ 瞬时拖动）", isOn: $viewModel.clickThrough)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .font(.system(size: 12))
-
-            Divider()
-
-            // Footer Actions
-            HStack {
-                Button("偏好设置…") {
-                    AppDelegate.shared?.openSettingsWindow()
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 12))
-
-                Spacer()
-
-                Button("重置位置") {
-                    viewModel.resetOverlayPosition()
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-
-                Text("·").foregroundStyle(.quaternary)
-
-                Button("退出") {
-                    viewModel.stop()
-                    NSApp.terminate(nil)
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            }
-        }
-        .padding(14)
-        .frame(width: 310)
-    }
-}
-
-// MARK: - Independent Settings Window
-
-struct SettingsView: View {
-    @ObservedObject var viewModel: SubtitleViewModel
-
-    var body: some View {
-        TabView {
-            generalAndPermissionsTab
-                .tabItem { Label("通用与权限", systemImage: "slider.horizontal.3") }
-
-            subtitleAppearanceTab
-                .tabItem { Label("字幕与无感", systemImage: "captions.bubble") }
-
-            hotkeysAndPowerTab
-                .tabItem { Label("快捷键与节能", systemImage: "command") }
-        }
-        .frame(width: 490, height: 420)
-        .onAppear {
-            viewModel.refreshPermissionStatus()
-        }
-    }
-
-    private var generalAndPermissionsTab: some View {
-        Form {
-            Section("场景预设（一键切换）") {
-                ForEach(ScenePreset.allCases) { preset in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(preset.rawValue).font(.headline)
-                            Text(preset.subtitle).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button(viewModel.activePreset == preset ? "当前使用" : "应用") {
-                            viewModel.applyPreset(preset)
-                        }
-                        .disabled(viewModel.activePreset == preset)
-                    }
-                }
-            }
-
-            Section("语音识别引擎（本地离线）") {
-                Picker("ASR 引擎", selection: $viewModel.asrEngine) {
-                    ForEach(ASREngineMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                HStack {
-                    let ready = QwenASREngine.isModelAvailable()
-                    Image(systemName: ready ? "bolt.circle.fill" : "exclamationmark.circle")
-                        .foregroundStyle(ready ? .green : .orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(ready ? "Qwen3-ASR-0.6B-Q8_0.gguf 已就绪（Metal GPU 加速）" : "未检测到本地 Qwen3-ASR 模型")
-                            .font(.caption)
-                        Text(QwenASREngine.defaultModelPath)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-            }
-
-            Section("系统权限自检") {
-                HStack {
-                    Image(systemName: viewModel.hasScreenCapturePermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(viewModel.hasScreenCapturePermission ? .green : .orange)
-                    VStack(alignment: .leading) {
-                        Text("屏幕录制与系统音频捕获")
-                        Text(viewModel.hasScreenCapturePermission ? "已授权" : "未授权（捕获系统/应用音频与明暗自适应需要此权限）")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("打开设置") { viewModel.openScreenRecordingSettings() }
-                }
-
-                HStack {
-                    let micOK = viewModel.micPermissionStatus == .authorized
-                    Image(systemName: micOK ? "checkmark.circle.fill" : "circle.dashed")
-                        .foregroundStyle(micOK ? .green : .secondary)
-                    VStack(alignment: .leading) {
-                        Text("麦克风权限（仅麦克风模式需要）")
-                        Text(micOK ? "已授权" : "未授权或尚未请求")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("打开设置") { viewModel.openMicrophoneSettings() }
-                }
-
-                Button("刷新权限状态") {
-                    viewModel.refreshPermissionStatus()
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var subtitleAppearanceTab: some View {
-        Form {
-            Section("字体与底衬") {
-                Picker("字体", selection: $viewModel.subtitleFont) {
-                    ForEach(SubtitleFontFamily.allCases) { f in
-                        Text(f.rawValue).tag(f)
-                    }
-                }
-
-                HStack {
-                    Text("字号：\(Int(viewModel.fontSize)) pt")
-                    Slider(value: $viewModel.fontSize, in: 16...46, step: 1)
-                }
-
-                HStack {
-                    Text("单行最大宽度：\(Int(viewModel.maxSubtitleWidth)) pt（超出自动换行）")
-                    Slider(value: $viewModel.maxSubtitleWidth, in: 360...960, step: 20)
-                }
-
-                HStack {
-                    Text("底衬不透明度：\(Int(viewModel.backgroundOpacity * 100))%")
-                    Slider(value: $viewModel.backgroundOpacity, in: 0...0.80, step: 0.02)
-                }
-
-                Toggle("贴字紧贴底衬（去大黑条，提高观影沉浸感）", isOn: $viewModel.textHuggingBackdrop)
-                Toggle("画面明暗自适应对比度（开启后将启用屏幕采集并显示紫色共享图标）", isOn: $viewModel.adaptiveContrast)
-                Toggle("自动适应字幕高度（不截断换行）", isOn: $viewModel.autoAdjustHeight)
-            }
-
-            Section("无感交互与停靠位") {
-                Picker("停靠位置", selection: $viewModel.dockPosition) {
-                    ForEach(DockPosition.allCases) { dock in
-                        Text(dock.rawValue).tag(dock)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                Toggle("默认鼠标穿透（按住 ⌘ Command 瞬时拖动/缩放/操作）", isOn: $viewModel.clickThrough)
-                Toggle("底部播放器进度条智能避让（鼠标移至底部自动上移）", isOn: $viewModel.avoidBottomPlayerBar)
-
-                HStack {
-                    let holdLabel = viewModel.minConfirmedHoldSeconds <= 0 ? "立即替换" : String(format: "至少 %.1f 秒", viewModel.minConfirmedHoldSeconds)
-                    Text("已译定稿停留：\(holdLabel)")
-                    Slider(value: $viewModel.minConfirmedHoldSeconds, in: 0...4, step: 0.5)
-                }
-
-                HStack {
-                    let fadeLabel = viewModel.silenceFadeSeconds <= 0 ? "永不淡出" : "\(Int(viewModel.silenceFadeSeconds)) 秒后淡出"
-                    Text("静音自动淡出：\(fadeLabel)")
-                    Slider(value: $viewModel.silenceFadeSeconds, in: 0...12, step: 1)
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var hotkeysAndPowerTab: some View {
-        Form {
-            Section("全局快捷键（任意全屏/播放器中可用）") {
-                ForEach(GlobalHotkeyAction.allCases, id: \.rawValue) { action in
-                    HStack {
-                        Text(action.title)
-                        Spacer()
-                        Text(action.shortcutLabel)
-                            .font(.system(.body, design: .monospaced))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 5))
-                    }
-                }
-
-                HStack {
-                    Text("按住 ⌘ Command 键")
-                    Spacer()
-                    Text("临时解除穿透并显示迷你工具条")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("节能与静默控制") {
-                Toggle("静音 10 秒后自动暂停语音识别引擎（检测到声音毫秒级唤醒）", isOn: $viewModel.enableEnergySleep)
-            }
-        }
-        .formStyle(.grouped)
-    }
-}
-
-#endif
 
 // MARK: - App Delegate & Main Entry
 

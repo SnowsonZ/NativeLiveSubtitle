@@ -180,7 +180,7 @@ enum ASREngineMode: String, CaseIterable, Identifiable {
         case .qwen3Metal:
             return "推荐：CPU Silero VAD 拦截静音（静音 0% GPU），有声时 Metal 极速推理（~25–35ms），兼顾超低延迟与长句断句质量"
         case .qwen3CPU:
-            return "与 Metal 相同精度权重，纯 M4 CPU/AMX 推理、全程 0% GPU，适合游戏或视频渲染时使用"
+            return "与 Metal 相同精度权重，纯 Apple Silicon CPU/AMX 推理、全程 0% GPU，适合游戏或视频渲染时使用"
         case .appleNative:
             return "系统内置 SpeechAnalyzer，主要运行在神经网络引擎 (ANE)，低功耗离线识别"
         }

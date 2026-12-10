@@ -14,7 +14,7 @@
 4. **本地安装与测试**：
    ```bash
    pkill -9 -x LiveSubtitle 2>/dev/null; sleep 1
-   rm -rf /Applications/LiveSubtitle.app && cp -R /tmp/LiveSubtitle.app /Applications/
+   rm -rf /Applications/LiveSubtitle.app && cp -R build/LiveSubtitle.app /Applications/
    xattr -cr /Applications/LiveSubtitle.app && open -n /Applications/LiveSubtitle.app
    ```
 

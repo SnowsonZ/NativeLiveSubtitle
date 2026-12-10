@@ -5,22 +5,99 @@ import NaturalLanguage
 
 /// Low-overhead, ultra-responsive native Metal/GGML Qwen3-ASR engine with Silero VAD v6.2 voice gating.
 final class QwenASREngine: @unchecked Sendable {
-    static let defaultModelPath: String = {
+    static let defaultModelsDirectory: String = {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return "\(home)/Library/Application Support/hex/models/Qwen3-ASR-0.6B-Q8_0.gguf"
+        return "\(home)/Library/Application Support/LiveSubtitle/models"
     }()
 
-    static let defaultVADModelPath: String = {
+    static let legacyModelsDirectory: String = {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return "\(home)/Library/Application Support/hex/models/silero-vad-v6.2-F32.gguf"
+        return "\(home)/Library/Application Support/hex/models"
     }()
 
-    static func isModelAvailable(at path: String = defaultModelPath) -> Bool {
-        FileManager.default.fileExists(atPath: path)
+    static let defaultRuntimeLibDirectory: String = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/Library/Application Support/LiveSubtitle/lib"
+    }()
+
+    static let defaultModelFilename = "Qwen3-ASR-0.6B-Q8_0.gguf"
+    static let defaultVADFilename = "silero-vad-v6.2-F32.gguf"
+
+    static func effectiveModelsDirectory(customDir: String?) -> String {
+        let trimmed = customDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty { return (trimmed as NSString).expandingTildeInPath }
+        if findModelFile(in: defaultModelsDirectory, preferredName: defaultModelFilename, prefix: "qwen3-asr") != nil {
+            return defaultModelsDirectory
+        }
+        if findModelFile(in: legacyModelsDirectory, preferredName: defaultModelFilename, prefix: "qwen3-asr") != nil {
+            return legacyModelsDirectory
+        }
+        return defaultModelsDirectory
     }
 
-    static func isVADAvailable(at path: String = defaultVADModelPath) -> Bool {
-        FileManager.default.fileExists(atPath: path)
+    private static func findModelFile(in dir: String, preferredName: String, prefix: String) -> String? {
+        let fm = FileManager.default
+        let exact = (dir as NSString).appendingPathComponent(preferredName)
+        if fm.fileExists(atPath: exact) { return exact }
+        guard let items = try? fm.contentsOfDirectory(atPath: dir) else { return nil }
+        if let matched = items.sorted().first(where: {
+            let lower = $0.lowercased()
+            return lower.hasPrefix(prefix) && lower.hasSuffix(".gguf")
+        }) {
+            return (dir as NSString).appendingPathComponent(matched)
+        }
+        return nil
+    }
+
+    static func resolveModelPath(customDir: String? = nil) -> String {
+        let dir = effectiveModelsDirectory(customDir: customDir)
+        return findModelFile(in: dir, preferredName: defaultModelFilename, prefix: "qwen3-asr")
+            ?? (dir as NSString).appendingPathComponent(defaultModelFilename)
+    }
+
+    static func resolveVADModelPath(customDir: String? = nil) -> String {
+        let dir = effectiveModelsDirectory(customDir: customDir)
+        return findModelFile(in: dir, preferredName: defaultVADFilename, prefix: "silero-vad")
+            ?? (dir as NSString).appendingPathComponent(defaultVADFilename)
+    }
+
+    static func isModelAvailable(customDir: String? = nil) -> Bool {
+        FileManager.default.fileExists(atPath: resolveModelPath(customDir: customDir))
+    }
+
+    static func isVADAvailable(customDir: String? = nil) -> Bool {
+        FileManager.default.fileExists(atPath: resolveVADModelPath(customDir: customDir))
+    }
+
+    static func resolveLibraryDirectory(customDir: String? = nil) -> String? {
+        let fm = FileManager.default
+        var candidateDirs: [String] = []
+        let trimmed = customDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            candidateDirs.append((trimmed as NSString).expandingTildeInPath)
+        }
+        if let fw = Bundle.main.privateFrameworksPath {
+            candidateDirs.append(fw)
+        }
+        if let envDir = ProcessInfo.processInfo.environment["TRANSCRIBE_LIB_DIR"], !envDir.isEmpty {
+            candidateDirs.append((envDir as NSString).expandingTildeInPath)
+        }
+        candidateDirs.append(defaultRuntimeLibDirectory)
+
+        for dir in candidateDirs {
+            if fm.fileExists(atPath: "\(dir)/libtranscribe.dylib") {
+                return dir
+            }
+        }
+        return nil
+    }
+
+    static func isLibraryAvailable(customDir: String? = nil) -> Bool {
+        resolveLibraryDirectory(customDir: customDir) != nil
+    }
+
+    static func isRuntimeReady(modelDir: String? = nil, libDir: String? = nil) -> Bool {
+        isModelAvailable(customDir: modelDir) && isLibraryAvailable(customDir: libDir)
     }
 
     // MARK: C Function Pointer Types (Verified against libtranscribe.dylib v0.5.2 ABI)
@@ -65,30 +142,19 @@ final class QwenASREngine: @unchecked Sendable {
     }
 
     private static var loadedSymbols: LibSymbols?
+    private static var loadedFromDir: String?
     private static let loadLock = NSLock()
 
-    private static func loadLibrary() throws -> LibSymbols {
+    private static func loadLibrary(customDir: String? = nil) throws -> LibSymbols {
         loadLock.lock()
         defer { loadLock.unlock() }
-        if let existing = loadedSymbols { return existing }
-
-        var candidateDirs: [String] = []
-        if let fw = Bundle.main.privateFrameworksPath {
-            candidateDirs.append(fw)
-        }
-        candidateDirs.append("/tmp/transcribe-metal/transcribe-native-macos-arm64-metal")
-
-        var chosenDir: String?
-        for dir in candidateDirs {
-            if FileManager.default.fileExists(atPath: "\(dir)/libtranscribe.dylib") {
-                chosenDir = dir
-                break
-            }
-        }
-        guard let dir = chosenDir else {
+        guard let dir = resolveLibraryDirectory(customDir: customDir) else {
             throw NSError(domain: "QwenASREngine", code: -10, userInfo: [
-                NSLocalizedDescriptionKey: "未找到内置 libtranscribe.dylib 动态库"
+                NSLocalizedDescriptionKey: "未找到 libtranscribe.dylib 动态库，请在「偏好设置 → 引擎与翻译」中指定动态库目录或使用内置打包版本"
             ])
+        }
+        if let existing = loadedSymbols, loadedFromDir == dir {
+            return existing
         }
 
         let deps = ["libggml-base.dylib", "libggml-cpu.dylib", "libggml-metal.dylib", "libggml.dylib"]
@@ -141,6 +207,7 @@ final class QwenASREngine: @unchecked Sendable {
 
         _ = syms.initBackends()
         loadedSymbols = syms
+        loadedFromDir = dir
         return syms
     }
 
@@ -205,8 +272,9 @@ final class QwenASREngine: @unchecked Sendable {
     var onResult: (@Sendable (_ text: String, _ detectedLang: AppLanguage?, _ isFinal: Bool, _ latencyMs: Double) -> Void)?
 
     init(
-        modelPath: String = QwenASREngine.defaultModelPath,
-        vadModelPath: String = QwenASREngine.defaultVADModelPath,
+        modelPath: String = QwenASREngine.resolveModelPath(),
+        vadModelPath: String = QwenASREngine.resolveVADModelPath(),
+        libraryDir: String? = nil,
         backend: ComputeBackend = .metalAuto
     ) throws {
         self.backend = backend
@@ -235,7 +303,7 @@ final class QwenASREngine: @unchecked Sendable {
             ])
         }
 
-        let syms = try Self.loadLibrary()
+        let syms = try Self.loadLibrary(customDir: libraryDir)
         self.symbols = syms
 
         var loadParams = [UInt8](repeating: 0, count: 128)

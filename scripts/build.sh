@@ -3,13 +3,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="LiveSubtitle"
+BUNDLE_ID="${BUNDLE_ID:-com.local.LiveSubtitle}"
 BUILD_DIR="$ROOT_DIR/build"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RES_DIR="$CONTENTS_DIR/Resources"
 FW_DIR="$CONTENTS_DIR/Frameworks"
-TRANSCRIBE_LIB_DIR="${TRANSCRIBE_LIB_DIR:-/tmp/transcribe-metal/transcribe-native-macos-arm64-metal}"
+TRANSCRIBE_LIB_DIR="${TRANSCRIBE_LIB_DIR:-$HOME/Library/Application Support/LiveSubtitle/lib}"
 
 echo "==> [1/6] 编译 Swift 源码 (v2.4 Ultra-Low-Latency VAD-Metal + 悬浮控制栏)..."
 rm -rf "$APP_DIR"
@@ -83,7 +84,7 @@ PY
 fi
 
 echo "==> [4/6] Writing Info.plist (v2.4, MenuBar LSUIElement)..."
-cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -95,7 +96,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.local.LiveSubtitle</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -145,10 +146,9 @@ else
 fi
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
-echo "==> [6/6] Exporting to /tmp/LiveSubtitle.app & /tmp/LiveSubtitle.zip..."
-rm -rf /tmp/LiveSubtitle.app /tmp/LiveSubtitle.zip
-cp -R "$APP_DIR" /tmp/LiveSubtitle.app
-(cd /tmp && ditto -c -k --sequesterRsrc --keepParent LiveSubtitle.app LiveSubtitle.zip)
+echo "==> [6/6] 打包分发产物至 build/LiveSubtitle.zip..."
+rm -f "$BUILD_DIR/$APP_NAME.zip"
+(cd "$BUILD_DIR" && ditto -c -k --sequesterRsrc --keepParent "$APP_NAME.app" "$APP_NAME.zip")
 
-ls -lh /tmp/LiveSubtitle.zip "$MACOS_DIR/$APP_NAME" "$FW_DIR"
-echo "==> Build v2.4 (Ultra-Low-Latency VAD-Metal + Floating HUD Toolbar) complete!"
+ls -lh "$BUILD_DIR/$APP_NAME.zip" "$MACOS_DIR/$APP_NAME" "$FW_DIR"
+echo "==> Build v2.4 complete: $APP_DIR"
