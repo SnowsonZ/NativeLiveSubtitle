@@ -279,20 +279,20 @@ final class QwenASREngine: @unchecked Sendable {
     ) throws {
         self.backend = backend
         if backend == .metalAuto {
-            self.minPartialSamples = 6400          // 0.40s first partial (snappy response)
-            self.minNewSamplesForPartial = 6400    // 0.40s new speech increment (~2 Hz responsive cadence)
-            self.partialIntervalSec = 0.42         // 420ms balanced interval (fast translation + moderate GPU)
-            self.silenceFinalizeSec = 0.50         // 500ms mid-sentence breath tolerance
-            self.sentenceEndSilenceSec = 0.34      // 340ms fast finalize on genuine complete sentences
+            self.minPartialSamples = 11200         // 0.70s first partial (avoids half-syllable hallucinations & noise pops)
+            self.minNewSamplesForPartial = 8000    // 0.50s new speech increment (~2 Hz steady cadence)
+            self.partialIntervalSec = 0.50         // 500ms balanced interval (stable clauses + low GPU churn)
+            self.silenceFinalizeSec = 0.52         // 520ms mid-sentence breath tolerance
+            self.sentenceEndSilenceSec = 0.36      // 360ms fast finalize on genuine complete sentences
             self.maxUtteranceSamples = 72000       // 4.5s ceiling keeps full-buffer re-decode fast
             self.softSentenceCutSamples = 40000    // 2.5s natural sentence-punctuation boundary cut
             self.softClauseCutSamples = 60000      // 3.75s fallback clause cut
         } else {
-            self.minPartialSamples = 8000          // 0.50s first partial
+            self.minPartialSamples = 11200         // 0.70s first partial
             self.minNewSamplesForPartial = 9600    // 0.60s new speech increment
             self.partialIntervalSec = 0.65         // 650ms balanced CPU cadence
-            self.silenceFinalizeSec = 0.52         // 520ms mid-sentence breath tolerance
-            self.sentenceEndSilenceSec = 0.36      // 360ms fast finalize on genuine complete sentences
+            self.silenceFinalizeSec = 0.54         // 540ms mid-sentence breath tolerance
+            self.sentenceEndSilenceSec = 0.38      // 380ms fast finalize on genuine complete sentences
             self.maxUtteranceSamples = 64000       // 4.0s ceiling
             self.softSentenceCutSamples = 38400    // 2.4s natural sentence-punctuation boundary cut
             self.softClauseCutSamples = 56000      // 3.5s fallback clause cut

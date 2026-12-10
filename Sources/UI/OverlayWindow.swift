@@ -259,9 +259,9 @@ final class OverlayWindowController: NSObject, NSWindowDelegate {
 
         let hudAllowance: CGFloat = 46
         let verticalPadding: CGFloat = 24
-        let targetHeight = min(max(totalHeight + hudAllowance + verticalPadding, 96), min(320, visibleFrame.height * 0.42))
+        let targetHeight = min(max(totalHeight + hudAllowance + verticalPadding, 112), min(320, visibleFrame.height * 0.42))
 
-        if abs(targetHeight - baseFrame.height) < 6 { return }
+        if abs(targetHeight - baseFrame.height) < 12 { return }
 
         var newResting = baseFrame
         if vm.dockPosition == .top {
@@ -736,15 +736,20 @@ struct SubtitleOverlayView: View {
     private var subtitleContent: some View {
         let primaryConfirmed = viewModel.confirmedPrimaryText
         let primaryVolatile = viewModel.volatilePrimaryText
+        let lockedPrefix = viewModel.volatilePrimaryLockedPrefix
+        let activeTail = viewModel.volatilePrimaryActiveTail
         let hasPrimary = !primaryConfirmed.isEmpty || !primaryVolatile.isEmpty
+        let warmWhite = Color(red: 0.965, green: 0.965, blue: 0.949)
 
         let secondaryText = viewModel.showSourceText ? viewModel.renderedSecondaryFullText : ""
+        let stageWidth = CGFloat(viewModel.maxSubtitleWidth)
+        let minAnchoredWidth: CGFloat = viewModel.textHuggingBackdrop ? min(stageWidth, 340) : stageWidth
 
         if !hasPrimary && secondaryText.isEmpty {
             if showHUD {
                 Text(viewModel.isRunning ? "正在监听音频，等待语音输入…" : "按 ⌥⌘S 或点击上方「开始」启动实时字幕")
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Color(red: 0.965, green: 0.965, blue: 0.949).opacity(0.75))
+                    .foregroundStyle(warmWhite.opacity(0.75))
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
                     .background(backdropShape(opacity: max(0.32, effectiveBackdropOpacity)))
@@ -752,9 +757,9 @@ struct SubtitleOverlayView: View {
                 Color.clear.frame(height: 1)
             }
         } else {
-            VStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: 5) {
                 if !secondaryText.isEmpty {
-                    HStack(spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         if let detected = viewModel.detectedLanguage {
                             Text(detected.shortName)
                                 .font(.system(size: 10, weight: .semibold))
@@ -765,9 +770,10 @@ struct SubtitleOverlayView: View {
                         }
                         Text(secondaryText)
                             .font(viewModel.subtitleFont.makeFont(size: max(13, viewModel.fontSize - 5), weight: .regular))
-                            .foregroundStyle(Color(red: 0.95, green: 0.95, blue: 0.93).opacity(0.78))
+                            .foregroundStyle(Color(red: 0.95, green: 0.95, blue: 0.93).opacity(0.76))
                             .lineSpacing(3)
-                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .shadow(color: .black.opacity(0.9), radius: 1.5, x: 0, y: 1)
@@ -775,43 +781,49 @@ struct SubtitleOverlayView: View {
                 }
 
                 if hasPrimary {
-                    buildStabilizedPrimaryText(confirmed: primaryConfirmed, volatile: primaryVolatile)
-                        .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
-                        .lineSpacing(CGFloat(viewModel.fontSize) * 0.35)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .shadow(color: .black.opacity(0.95), radius: 1.4, x: 0, y: 1)
-                        .shadow(color: .black.opacity(0.62), radius: 7, x: 0, y: 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        // Top slot: previous finalized sentence (dims to 62% only when a new active sentence is below)
+                        if !primaryConfirmed.isEmpty {
+                            Text(primaryConfirmed)
+                                .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
+                                .foregroundStyle(warmWhite.opacity(primaryVolatile.isEmpty ? 1.0 : 0.62))
+                                .lineSpacing(CGFloat(viewModel.fontSize) * 0.28)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        // Bottom slot: active streaming sentence (100% locked prefix + 70% settling tail)
+                        if !primaryVolatile.isEmpty {
+                            buildStabilizedVolatileText(lockedPrefix: lockedPrefix, activeTail: activeTail, warmWhite: warmWhite)
+                                .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
+                                .lineSpacing(CGFloat(viewModel.fontSize) * 0.28)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.95), radius: 1.4, x: 0, y: 1)
+                    .shadow(color: .black.opacity(0.62), radius: 7, x: 0, y: 2)
                 }
             }
+            .frame(minWidth: minAnchoredWidth, maxWidth: stageWidth, alignment: .leading)
             .padding(.horizontal, viewModel.textHuggingBackdrop ? 18 : 22)
             .padding(.vertical, viewModel.textHuggingBackdrop ? 9 : 11)
-            .frame(maxWidth: viewModel.textHuggingBackdrop ? nil : CGFloat(viewModel.maxSubtitleWidth) + 44)
             .background(backdropShape(opacity: effectiveBackdropOpacity))
-            // Outer width cap without background: shrinks tightly to short text, wraps cleanly at maxSubtitleWidth.
-            .frame(maxWidth: CGFloat(viewModel.maxSubtitleWidth) + 44, alignment: .center)
+            .frame(maxWidth: stageWidth + 44, alignment: .center)
             .transaction { $0.animation = nil }
         }
     }
 
-    private func buildStabilizedPrimaryText(confirmed: String, volatile: String) -> Text {
-        let warmWhite = Color(red: 0.965, green: 0.965, blue: 0.949)
-        let sep: String
-        if !confirmed.isEmpty && !volatile.isEmpty {
-            let trimmed = confirmed.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let last = trimmed.last, ".?!。？！".contains(last) {
-                sep = "\n"
-            } else {
-                let lastScalar = trimmed.unicodeScalars.last?.value ?? 0
-                let isCJK = (0x4E00...0x9FFF).contains(lastScalar) || (0x3040...0x30FF).contains(lastScalar)
-                sep = isCJK ? "" : " "
-            }
-        } else {
-            sep = ""
+    private func buildStabilizedVolatileText(lockedPrefix: String, activeTail: String, warmWhite: Color) -> Text {
+        let draftTint = Color(red: 0.85, green: 0.89, blue: 0.95)
+        if lockedPrefix.isEmpty {
+            return Text(activeTail).foregroundStyle(draftTint.opacity(0.74))
         }
-        let confirmedPart = Text(confirmed).foregroundStyle(warmWhite)
-        let volatilePart = Text(sep + volatile).foregroundStyle(warmWhite.opacity(0.76))
-        return Text("\(confirmedPart)\(volatilePart)")
+        let lockedPart = Text(lockedPrefix).foregroundStyle(warmWhite)
+        let tailPart = Text(activeTail).foregroundStyle(draftTint.opacity(0.64))
+        return Text("\(lockedPart)\(tailPart)")
     }
 
     @ViewBuilder

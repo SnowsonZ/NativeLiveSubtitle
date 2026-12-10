@@ -154,11 +154,12 @@ final class SubtitleViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var detectedLanguage: AppLanguage?
 
-    // Stabilized rendering: confirmed (100% opacity) vs volatile (72% opacity)
+    // Stabilized rendering: top slot (confirmed previous) vs bottom slot (locked prefix + active tail)
     @Published var confirmedSourceText: String = ""
     @Published var volatileSourceText: String = ""
     @Published var confirmedTranslatedText: String = ""
     @Published var volatileTranslatedText: String = ""
+    @Published var lockedVolatileTranslatedPrefix: String = ""
 
     // Permission states
     @Published var hasScreenCapturePermission: Bool = false
@@ -182,6 +183,8 @@ final class SubtitleViewModel: ObservableObject {
     private var pendingVolatileTranslateTask: Task<Void, Never>?
     private var incompleteSentencePrefix: String = ""
     private var incompleteSentenceUpdatedAt: CFAbsoluteTime = 0
+    private var previousVolatileCandidate: String = ""
+    private var lastVolatileRawTranslation: String = ""
 
     private let llmTranslator = OpenAICompatibleTranslator()
     private let llmCredentials = LLMCredentialStore()
@@ -227,9 +230,26 @@ final class SubtitleViewModel: ObservableObject {
     }
 
     var volatilePrimaryText: String {
-        if displayMode == .sourceOnly || isSameLanguageAsTarget { return volatileSourceText }
+        if displayMode == .sourceOnly || isSameLanguageAsTarget {
+            return Self.stripPrematureVolatilePeriod(volatileSourceText)
+        }
         // Never flash raw source audio text while translation is in flight.
         return volatileTranslatedText
+    }
+
+    var volatilePrimaryLockedPrefix: String {
+        if displayMode == .sourceOnly || isSameLanguageAsTarget { return "" }
+        let full = volatileTranslatedText
+        let locked = lockedVolatileTranslatedPrefix
+        guard !locked.isEmpty, full.hasPrefix(locked) else { return "" }
+        return locked
+    }
+
+    var volatilePrimaryActiveTail: String {
+        let full = volatilePrimaryText
+        let locked = volatilePrimaryLockedPrefix
+        guard !locked.isEmpty, full.hasPrefix(locked) else { return full }
+        return String(full.dropFirst(locked.count))
     }
 
     var renderedPrimaryFullText: String {
@@ -800,6 +820,9 @@ final class SubtitleViewModel: ObservableObject {
         volatileSourceText = ""
         confirmedTranslatedText = ""
         volatileTranslatedText = ""
+        lockedVolatileTranslatedPrefix = ""
+        previousVolatileCandidate = ""
+        lastVolatileRawTranslation = ""
         incompleteSentencePrefix = ""
         incompleteSentenceUpdatedAt = 0
         lastScores.removeAll()
@@ -829,6 +852,9 @@ final class SubtitleViewModel: ObservableObject {
         confirmedClearTask?.cancel()
         confirmedClearTask = nil
         confirmedHoldUntil = 0
+        lockedVolatileTranslatedPrefix = ""
+        previousVolatileCandidate = ""
+        lastVolatileRawTranslation = ""
         incompleteSentencePrefix = ""
         incompleteSentenceUpdatedAt = 0
 
@@ -1057,27 +1083,60 @@ final class SubtitleViewModel: ObservableObject {
         let now = CFAbsoluteTimeGetCurrent()
 
         // Expire stale incomplete-sentence prefix after 2.4s of silence or once it's already long.
+        // Promote any pending short fragment from the bottom slot to the top slot before starting a fresh sentence.
         if !incompleteSentencePrefix.isEmpty && ((now - incompleteSentenceUpdatedAt) > 2.4 || incompleteSentencePrefix.count > 75) {
+            if !volatileSourceText.isEmpty {
+                confirmedSourceText = volatileSourceText
+                let promotedTranslation = lastVolatileRawTranslation.isEmpty ? volatileTranslatedText : lastVolatileRawTranslation
+                if !promotedTranslation.isEmpty {
+                    confirmedTranslatedText = promotedTranslation
+                }
+                volatileSourceText = ""
+                volatileTranslatedText = ""
+                resetVolatilePrefixStabilizer()
+            }
             incompleteSentencePrefix = ""
         }
 
         let stitched = incompleteSentencePrefix.isEmpty ? text : Self.stitchClauses(incompleteSentencePrefix, text)
-        let trimmed = trimToDisplayWindow(stitched, maxChars: 130)
+        let trimmed = trimToDisplayWindow(stitched, maxChars: Self.recommendedDisplayMaxChars(for: stitched))
 
         if isFinal {
             confirmedClearTask?.cancel()
             confirmedClearTask = nil
-            // Keep stitching if the chunk lacks terminal punctuation OR is a tiny premature-period fragment (e.g. "So.", "所以。").
-            let isShortFragment = Self.isShortFragment(trimmed)
-            if (!Self.endsWithTerminalPunctuation(trimmed) || isShortFragment) && trimmed.count < 72 {
-                incompleteSentencePrefix = isShortFragment ? Self.stripTrailingPeriod(trimmed) : trimmed
-                incompleteSentenceUpdatedAt = now
-            } else {
+            // Hard guard against isolated 1-word/1-char noise hallucinations (e.g. "是。", "四。", "Et."):
+            // never let a noise pop wipe out the previous finalized sentence in the top slot.
+            if Self.isNoiseOrIsolatedFragment(trimmed) {
+                volatileSourceText = ""
+                volatileTranslatedText = ""
+                resetVolatilePrefixStabilizer()
                 incompleteSentencePrefix = ""
+                overlayController.adjustHeightIfNeeded()
+                return
             }
+
+            // Keep short fragments anchored in the bottom volatile slot while awaiting continuation
+            // so the previous full sentence stays uninterrupted in the top slot.
+            let isShortFragment = Self.isShortFragment(trimmed)
+            if isShortFragment && trimmed.count < 40 {
+                incompleteSentencePrefix = Self.stripTrailingPeriod(trimmed)
+                incompleteSentenceUpdatedAt = now
+                volatileSourceText = trimmed
+                if selectedLang == targetLanguage {
+                    volatileTranslatedText = Self.stripPrematureVolatilePeriod(trimmed)
+                    overlayController.adjustHeightIfNeeded()
+                } else {
+                    scheduleVolatileTranslation(text: trimmed, sourceLang: selectedLang)
+                }
+                return
+            }
+
+            incompleteSentencePrefix = ""
             confirmedSourceText = trimmed
             volatileSourceText = ""
-            confirmedHoldUntil = now + minConfirmedHoldSeconds
+            resetVolatilePrefixStabilizer()
+            let holdDuration = adaptiveHoldDuration(for: trimmed)
+            confirmedHoldUntil = now + holdDuration
             if selectedLang == targetLanguage {
                 confirmedTranslatedText = trimmed
                 volatileTranslatedText = ""
@@ -1086,43 +1145,16 @@ final class SubtitleViewModel: ObservableObject {
                 translateConfirmed(text: trimmed, sourceLang: selectedLang)
             }
         } else {
-            if trimmed == volatileSourceText && confirmedSourceText.isEmpty {
+            if Self.isNoiseOrIsolatedFragment(trimmed) {
                 return
             }
-            if !incompleteSentencePrefix.isEmpty {
-                // Mid-sentence continuation: carry over existing translated text into volatile so the subtitle never blanks out while re-translating!
-                confirmedClearTask?.cancel()
-                confirmedClearTask = nil
-                if !confirmedTranslatedText.isEmpty && volatileTranslatedText.isEmpty {
-                    volatileTranslatedText = confirmedTranslatedText
-                }
-                confirmedSourceText = ""
-                confirmedTranslatedText = ""
-            } else if !confirmedSourceText.isEmpty {
-                let remaining = confirmedHoldUntil - now
-                if remaining > 0.05 {
-                    // Respect minimum hold time for a completed sentence before replacing with the next sentence.
-                    if confirmedClearTask == nil {
-                        let delayNs = UInt64(remaining * 1_000_000_000)
-                        confirmedClearTask = Task { @MainActor [weak self] in
-                            try? await Task.sleep(nanoseconds: delayNs)
-                            guard let self, !Task.isCancelled, self.isRunning else { return }
-                            if !self.volatileSourceText.isEmpty {
-                                self.confirmedSourceText = ""
-                                self.confirmedTranslatedText = ""
-                                self.overlayController.adjustHeightIfNeeded()
-                            }
-                            self.confirmedClearTask = nil
-                        }
-                    }
-                } else {
-                    confirmedSourceText = ""
-                    confirmedTranslatedText = ""
-                }
+            if trimmed == volatileSourceText && !volatileTranslatedText.isEmpty {
+                return
             }
+            // Keep the previous finalized sentence anchored in the top slot as context while the new sentence streams below.
             volatileSourceText = trimmed
             if selectedLang == targetLanguage {
-                volatileTranslatedText = trimmed
+                volatileTranslatedText = Self.stripPrematureVolatilePeriod(trimmed)
                 overlayController.adjustHeightIfNeeded()
             } else {
                 scheduleVolatileTranslation(text: trimmed, sourceLang: selectedLang)
@@ -1405,26 +1437,201 @@ final class SubtitleViewModel: ObservableObject {
         lastTextActivityDate = Date()
         if isSilenceFaded { isSilenceFaded = false }
 
+        let trimmed = trimToDisplayWindow(text, maxChars: Self.recommendedDisplayMaxChars(for: text))
         if isFinal {
-            // Keep subtitle area concise: keep at most ~90 chars of confirmed tail
-            confirmedSourceText = trimToDisplayWindow(text, maxChars: 110)
+            confirmedClearTask?.cancel()
+            confirmedClearTask = nil
+            if Self.isNoiseOrIsolatedFragment(trimmed) {
+                volatileSourceText = ""
+                volatileTranslatedText = ""
+                resetVolatilePrefixStabilizer()
+                overlayController.adjustHeightIfNeeded()
+                return
+            }
+            confirmedSourceText = trimmed
             volatileSourceText = ""
+            resetVolatilePrefixStabilizer()
+            let holdDuration = adaptiveHoldDuration(for: trimmed)
+            confirmedHoldUntil = CFAbsoluteTimeGetCurrent() + holdDuration
             if selectedLang == targetLanguage {
-                confirmedTranslatedText = confirmedSourceText
+                confirmedTranslatedText = trimmed
                 volatileTranslatedText = ""
                 overlayController.adjustHeightIfNeeded()
             } else {
-                translateConfirmed(text: confirmedSourceText, sourceLang: selectedLang)
+                translateConfirmed(text: trimmed, sourceLang: selectedLang)
             }
         } else {
-            volatileSourceText = trimToDisplayWindow(text, maxChars: 110)
+            if Self.isNoiseOrIsolatedFragment(trimmed) {
+                return
+            }
+            volatileSourceText = trimmed
             if selectedLang == targetLanguage {
-                volatileTranslatedText = volatileSourceText
+                volatileTranslatedText = trimmed
                 overlayController.adjustHeightIfNeeded()
             } else {
-                scheduleVolatileTranslation(text: volatileSourceText, sourceLang: selectedLang)
+                scheduleVolatileTranslation(text: trimmed, sourceLang: selectedLang)
             }
         }
+    }
+
+    private static func isMostlyCJK(_ text: String) -> Bool {
+        let c = scriptCounts(in: text)
+        return (c.han + c.kana + c.hangul) >= c.latin
+    }
+
+    private static func recommendedDisplayMaxChars(for text: String) -> Int {
+        isMostlyCJK(text) ? 56 : 100
+    }
+
+    private static let isolatedNoiseWords: Set<String> = [
+        "a", "an", "the", "it", "its", "it's", "is", "at", "et", "in", "on", "of", "to",
+        "for", "and", "or", "but", "so", "uh", "um", "oh", "ah", "hm", "hmm", "er",
+        "yes", "yeah", "no", "one", "two", "four", "well", "okay", "ok", "that", "this"
+    ]
+
+    private static let danglingTrailingWords: Set<String> = [
+        "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by", "from",
+        "into", "about", "as", "and", "or", "but", "if", "when", "while", "that",
+        "which", "who", "where", "is", "are", "was", "were", "be", "have", "has",
+        "had", "will", "would", "can", "could", "should", "very", "most", "more",
+        "right", "left", "this", "these", "those", "their", "your", "our", "its"
+    ]
+
+    /// Filters out 1-char CJK or standalone 1-word non-interrogative/non-exclamatory Latin pops
+    /// (e.g. "是。", "四。", "Et.", "Often.", "Languages.") so they never overwrite a finalized sentence or pollute the next clause.
+    private static func isNoiseOrIsolatedFragment(_ text: String) -> Bool {
+        let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimSet = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters)
+            .union(.symbols)
+        let stripped = rawTrimmed.trimmingCharacters(in: trimSet)
+        guard !stripped.isEmpty else { return true }
+        if isMostlyCJK(stripped) {
+            return stripped.count <= 1
+        }
+        let words = stripped.split(whereSeparator: { $0.isWhitespace })
+        guard words.count <= 1 else { return false }
+        if let last = rawTrimmed.last, "?！!？".contains(last), stripped.count > 3 {
+            return false
+        }
+        return true
+    }
+
+    private static func endsWithDanglingModifier(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !isMostlyCJK(t), !endsWithClauseOrTerminalPunctuation(t) else { return false }
+        let words = t.split(whereSeparator: { $0.isWhitespace })
+        guard words.count >= 2, let lastRaw = words.last else { return false }
+        let last = String(lastRaw).lowercased().trimmingCharacters(in: .punctuationCharacters)
+        return danglingTrailingWords.contains(last)
+    }
+
+    private static func isTinyInitialFragment(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return true }
+        if isMostlyCJK(t) { return t.count < 4 }
+        return t.split(whereSeparator: { $0.isWhitespace }).count < 3
+    }
+
+    private static func endsWithClauseOrTerminalPunctuation(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = t.last else { return false }
+        return ",.;!?，。；！？、".contains(last)
+    }
+
+    private func adaptiveHoldDuration(for text: String) -> Double {
+        if minConfirmedHoldSeconds <= 0.05 { return 0.45 }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rate = Self.isMostlyCJK(trimmed) ? 13.0 : 18.0
+        let computed = 0.9 + Double(trimmed.count) / rate
+        return min(3.8, max(max(minConfirmedHoldSeconds, 1.0), computed))
+    }
+
+    private func scheduleConfirmedHoldExpiry(after delay: Double) {
+        confirmedClearTask?.cancel()
+        let delayNs = UInt64(max(0.1, delay) * 1_000_000_000)
+        confirmedClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self, !Task.isCancelled, self.isRunning else { return }
+            if !self.volatileSourceText.isEmpty {
+                self.confirmedSourceText = ""
+                self.confirmedTranslatedText = ""
+                self.overlayController.adjustHeightIfNeeded()
+            }
+            self.confirmedClearTask = nil
+        }
+    }
+
+    private func resetVolatilePrefixStabilizer() {
+        lockedVolatileTranslatedPrefix = ""
+        previousVolatileCandidate = ""
+        lastVolatileRawTranslation = ""
+    }
+
+    /// Removes a premature trailing period (`。` / `.`) from still-streaming volatile drafts
+    /// while preserving ellipses (`...` / `……`), abbreviations (`Mr.`, `U.S.`), and `?` / `!`.
+    private static func stripPrematureVolatilePeriod(_ text: String) -> String {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return t }
+        if t.hasSuffix("...") || t.hasSuffix("……") || t.hasSuffix("..") {
+            return t
+        }
+        if let last = t.last, last == "。" {
+            t.removeLast()
+        } else if let last = t.last, last == "." {
+            let lower = t.lowercased()
+            let abbrevs = ["mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "u.s.", "u.k.", "vs.", "etc.", "e.g.", "i.e."]
+            if !abbrevs.contains(where: { lower.hasSuffix($0) }) {
+                t.removeLast()
+            }
+        }
+        return t
+    }
+
+    private func applyVolatileTranslation(_ newText: String) {
+        let rawClipped = trimToDisplayWindow(newText, maxChars: Self.recommendedDisplayMaxChars(for: newText))
+        lastVolatileRawTranslation = rawClipped
+        let clipped = Self.stripPrematureVolatilePeriod(rawClipped)
+        let prev = previousVolatileCandidate
+        previousVolatileCandidate = clipped
+
+        if prev.isEmpty {
+            if !lockedVolatileTranslatedPrefix.isEmpty && !clipped.hasPrefix(lockedVolatileTranslatedPrefix) {
+                lockedVolatileTranslatedPrefix = ""
+            }
+        } else {
+            let agreed = Self.stableCommonPrefix(prev, clipped)
+            if lockedVolatileTranslatedPrefix.isEmpty {
+                lockedVolatileTranslatedPrefix = agreed
+            } else if clipped.hasPrefix(lockedVolatileTranslatedPrefix) {
+                if agreed.count > lockedVolatileTranslatedPrefix.count {
+                    lockedVolatileTranslatedPrefix = agreed
+                }
+            } else {
+                let shared = Self.stableCommonPrefix(lockedVolatileTranslatedPrefix, clipped)
+                if shared.count * 2 >= lockedVolatileTranslatedPrefix.count {
+                    lockedVolatileTranslatedPrefix = shared.count >= agreed.count ? shared : agreed
+                } else {
+                    lockedVolatileTranslatedPrefix = ""
+                }
+            }
+        }
+        volatileTranslatedText = clipped
+    }
+
+    private static func stableCommonPrefix(_ a: String, _ b: String) -> String {
+        let prefix = String(zip(a, b).prefix(while: { $0 == $1 }).map { $0.0 })
+        guard !prefix.isEmpty else { return "" }
+        if isMostlyCJK(prefix) {
+            return prefix
+        }
+        if a.count == prefix.count || b.count == prefix.count {
+            return prefix
+        }
+        if let lastSpace = prefix.lastIndex(of: " ") {
+            return String(prefix[...lastSpace])
+        }
+        return ""
     }
 
     private func trimToDisplayWindow(_ text: String, maxChars: Int) -> String {
@@ -1449,6 +1656,9 @@ final class SubtitleViewModel: ObservableObject {
         queuedVolatileText = nil
         queuedVolatileSourceLang = nil
         lastTranslatedVolatileNorm = ""
+        lockedVolatileTranslatedPrefix = ""
+        previousVolatileCandidate = ""
+        lastVolatileRawTranslation = ""
         isTranslatingVolatile = false
         pendingConfirmedText = nil
         translationConfig = nil
@@ -1518,9 +1728,14 @@ final class SubtitleViewModel: ObservableObject {
         let contextID = llmContextID
 
         if config == nil && !norm.isEmpty && norm == lastTranslatedVolatileNorm && !volatileTranslatedText.isEmpty {
-            confirmedTranslatedText = volatileTranslatedText
+            let sourceForFinal = lastVolatileRawTranslation.isEmpty ? volatileTranslatedText : lastVolatileRawTranslation
+            let finalized = trimToDisplayWindow(sourceForFinal, maxChars: Self.recommendedDisplayMaxChars(for: sourceForFinal))
+            confirmedTranslatedText = finalized
             volatileTranslatedText = ""
+            resetVolatilePrefixStabilizer()
             lastTranslatedVolatileNorm = ""
+            let hold = adaptiveHoldDuration(for: finalized)
+            confirmedHoldUntil = CFAbsoluteTimeGetCurrent() + hold
             overlayController.adjustHeightIfNeeded()
             return
         }
@@ -1528,8 +1743,10 @@ final class SubtitleViewModel: ObservableObject {
 
         if let config {
             if !volatileTranslatedText.isEmpty {
-                confirmedTranslatedText = volatileTranslatedText
+                let sourceForFinal = lastVolatileRawTranslation.isEmpty ? volatileTranslatedText : lastVolatileRawTranslation
+                confirmedTranslatedText = sourceForFinal
                 volatileTranslatedText = ""
+                resetVolatilePrefixStabilizer()
                 overlayController.adjustHeightIfNeeded()
             }
             let target = targetLanguage
@@ -1541,8 +1758,12 @@ final class SubtitleViewModel: ObservableObject {
                     let res = try await llmTranslator.translate(text: text, sourceLang: sourceLang, targetLang: target, config: config, contextID: contextID, recordHistory: true)
                     guard self.isRunning, contextID == self.llmContextID else { return }
                     if !res.text.isEmpty {
-                        self.confirmedTranslatedText = res.text
+                        let finalized = self.trimToDisplayWindow(res.text, maxChars: Self.recommendedDisplayMaxChars(for: res.text))
+                        self.confirmedTranslatedText = finalized
                         self.volatileTranslatedText = ""
+                        self.resetVolatilePrefixStabilizer()
+                        let hold = self.adaptiveHoldDuration(for: finalized)
+                        self.confirmedHoldUntil = CFAbsoluteTimeGetCurrent() + hold
                         self.errorMessage = nil
                         self.overlayController.adjustHeightIfNeeded()
                     }
@@ -1550,8 +1771,12 @@ final class SubtitleViewModel: ObservableObject {
                     guard self.isRunning, contextID == self.llmContextID else { return }
                     let session = self.sessionFor(source: sourceLang, target: target)
                     if let fallback = try? await session.translate(text), self.isRunning, contextID == self.llmContextID {
-                        self.confirmedTranslatedText = fallback.targetText
+                        let finalized = self.trimToDisplayWindow(fallback.targetText, maxChars: Self.recommendedDisplayMaxChars(for: fallback.targetText))
+                        self.confirmedTranslatedText = finalized
                         self.volatileTranslatedText = ""
+                        self.resetVolatilePrefixStabilizer()
+                        let hold = self.adaptiveHoldDuration(for: finalized)
+                        self.confirmedHoldUntil = CFAbsoluteTimeGetCurrent() + hold
                         self.overlayController.adjustHeightIfNeeded()
                     }
                 }
@@ -1566,8 +1791,12 @@ final class SubtitleViewModel: ObservableObject {
             do {
                 let response = try await session.translate(text)
                 guard self.isRunning, contextID == self.llmContextID else { return }
-                self.confirmedTranslatedText = response.targetText
+                let finalized = self.trimToDisplayWindow(response.targetText, maxChars: Self.recommendedDisplayMaxChars(for: response.targetText))
+                self.confirmedTranslatedText = finalized
                 self.volatileTranslatedText = ""
+                self.resetVolatilePrefixStabilizer()
+                let hold = self.adaptiveHoldDuration(for: finalized)
+                self.confirmedHoldUntil = CFAbsoluteTimeGetCurrent() + hold
                 self.errorMessage = nil
                 self.overlayController.adjustHeightIfNeeded()
             } catch {
@@ -1583,6 +1812,7 @@ final class SubtitleViewModel: ObservableObject {
     }
 
     private func scheduleVolatileTranslation(text: String, sourceLang: AppLanguage) {
+        guard !Self.isNoiseOrIsolatedFragment(text) else { return }
         let norm = normalizedForDedup(text)
         guard !norm.isEmpty, norm != lastTranslatedVolatileNorm else { return }
 
@@ -1591,9 +1821,38 @@ final class SubtitleViewModel: ObservableObject {
 
         if isTranslatingVolatile { return }
 
-        // Ultra-responsive volatile translation cadence: 60ms for Apple offline NMT, 250ms for non-hybrid LLM
+        // Semantic micro-buffering:
+        // 1) Hold tiny sentence starts for 220ms and drop them if they remain isolated noise.
+        // 2) Hold dangling English modifiers (e.g. "at the right", "of the") for 380ms so the next content word lands first.
+        // 3) Flush immediately at clause punctuation; pace steady updates at 160ms (Apple NMT) / 250ms (LLM).
         let useLLMVolatile = !llmHybridFastPreview && liveLLMConfiguration != nil
-        let minInterval: CFAbsoluteTime = useLLMVolatile ? 0.25 : 0.06
+        let hasPunctuation = Self.endsWithClauseOrTerminalPunctuation(text)
+        if volatileTranslatedText.isEmpty && Self.isTinyInitialFragment(text) && !hasPunctuation {
+            volatileThrottleTask?.cancel()
+            volatileThrottleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard let self, !Task.isCancelled, self.isRunning else { return }
+                if let q = self.queuedVolatileText, Self.isNoiseOrIsolatedFragment(q) {
+                    self.queuedVolatileText = nil
+                    self.queuedVolatileSourceLang = nil
+                    return
+                }
+                self.startVolatileTranslationLoop()
+            }
+            return
+        }
+
+        if !hasPunctuation && Self.endsWithDanglingModifier(text) {
+            volatileThrottleTask?.cancel()
+            volatileThrottleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 380_000_000)
+                guard let self, !Task.isCancelled, self.isRunning else { return }
+                self.startVolatileTranslationLoop()
+            }
+            return
+        }
+
+        let minInterval: CFAbsoluteTime = hasPunctuation ? 0.02 : (useLLMVolatile ? 0.25 : 0.16)
         let elapsed = CFAbsoluteTimeGetCurrent() - lastVolatileTranslateDispatchTime
         if elapsed < minInterval {
             let delayNs = UInt64((minInterval - elapsed) * 1_000_000_000)
@@ -1634,7 +1893,7 @@ final class SubtitleViewModel: ObservableObject {
                     if let res = try? await self.llmTranslator.translate(text: currentText, sourceLang: currentLang, targetLang: self.targetLanguage, config: config, contextID: contextID, recordHistory: false),
                        !Task.isCancelled, self.isRunning, contextID == self.llmContextID, !res.text.isEmpty {
                         self.lastTranslatedVolatileNorm = norm
-                        self.volatileTranslatedText = res.text
+                        self.applyVolatileTranslation(res.text)
                         self.errorMessage = nil
                         self.overlayController.adjustHeightIfNeeded()
                     }
@@ -1645,7 +1904,7 @@ final class SubtitleViewModel: ObservableObject {
                         let response = try await session.translate(currentText)
                         guard !Task.isCancelled, self.isRunning, contextID == self.llmContextID else { break }
                         self.lastTranslatedVolatileNorm = norm
-                        self.volatileTranslatedText = response.targetText
+                        self.applyVolatileTranslation(response.targetText)
                         self.errorMessage = nil
                         self.overlayController.adjustHeightIfNeeded()
                     } catch {
@@ -1663,7 +1922,7 @@ final class SubtitleViewModel: ObservableObject {
                 if let next = self.queuedVolatileText, let nextLang = self.queuedVolatileSourceLang {
                     self.queuedVolatileText = nil
                     self.queuedVolatileSourceLang = nil
-                    let loopInterval: CFAbsoluteTime = config == nil ? 0.06 : 0.25
+                    let loopInterval: CFAbsoluteTime = config == nil ? 0.14 : 0.25
                     let sinceLast = CFAbsoluteTimeGetCurrent() - self.lastVolatileTranslateDispatchTime
                     if sinceLast < loopInterval {
                         try? await Task.sleep(nanoseconds: UInt64((loopInterval - sinceLast) * 1_000_000_000))
