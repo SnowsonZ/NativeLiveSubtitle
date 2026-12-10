@@ -1,0 +1,34 @@
+# Build & Distribution Artifacts
+NativeLiveSubtitle.app/
+*.zip
+*.dmg
+*.pkg
+*.dSYM/
+*.o
+
+# Generated Icon Intermediates (regenerate via generate_icon.swift)
+AppIcon.iconset/
+AppIcon_1024.png
+
+# Native Libraries & Large Local Models (user-supplied)
+*.dylib
+*.gguf
+*.bin
+*.mlmodelc/
+
+# SwiftPM / Xcode / macOS
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcuserstate
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Local Secrets & Environment
+.env
+.env.local
+*.p12
+*.mobileprovision
