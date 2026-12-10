@@ -1010,7 +1010,7 @@ final class SubtitleViewModel: ObservableObject {
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let display = content.displays.first else {
-            throw NSError(domain: "NativeLiveSubtitle", code: -1, userInfo: [NSLocalizedDescriptionKey: "未检测到显示器"])
+            throw NSError(domain: "LiveSubtitle", code: -1, userInfo: [NSLocalizedDescriptionKey: "未检测到显示器"])
         }
 
         let filter: SCContentFilter
@@ -1059,8 +1059,8 @@ final class SubtitleViewModel: ObservableObject {
         self.scDelegate = delegate
 
         let stream = SCStream(filter: filter, configuration: config, delegate: delegate)
-        let audioQueue = DispatchQueue(label: "com.nativelivesubtitle.audio", qos: .userInteractive)
-        let lumaQueue = DispatchQueue(label: "com.nativelivesubtitle.luma", qos: .utility)
+        let audioQueue = DispatchQueue(label: "com.livesubtitle.audio", qos: .userInteractive)
+        let lumaQueue = DispatchQueue(label: "com.livesubtitle.luma", qos: .utility)
 
         try stream.addStreamOutput(delegate, type: .audio, sampleHandlerQueue: audioQueue)
         if adaptiveContrast {
@@ -1074,7 +1074,7 @@ final class SubtitleViewModel: ObservableObject {
         let granted = await AVCaptureDevice.requestAccess(for: .audio)
         refreshPermissionStatus()
         guard granted else {
-            throw NSError(domain: "NativeLiveSubtitle", code: -2, userInfo: [NSLocalizedDescriptionKey: "未授予麦克风权限"])
+            throw NSError(domain: "LiveSubtitle", code: -2, userInfo: [NSLocalizedDescriptionKey: "未授予麦克风权限"])
         }
 
         let engine = AVAudioEngine()
@@ -1436,7 +1436,7 @@ struct LegacyMenuBarPopoverView: View {
                         Circle()
                             .fill(viewModel.isRunning ? (viewModel.isSleeping ? Color.orange : Color.green) : Color.secondary.opacity(0.4))
                             .frame(width: 8, height: 8)
-                        Text("NativeLiveSubtitle")
+                        Text("LiveSubtitle")
                             .font(.system(size: 13, weight: .semibold))
                     }
                     Text(viewModel.statusText)
@@ -1815,7 +1815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let hosting = NSHostingController(rootView: SettingsView(viewModel: SubtitleViewModel.shared))
         let win = NSWindow(contentViewController: hosting)
-        win.title = "NativeLiveSubtitle 偏好设置"
+        win.title = "LiveSubtitle 偏好设置"
         win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
@@ -1835,7 +1835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct NativeLiveSubtitleApp: App {
+struct LiveSubtitleApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var menuBarStatus = SubtitleViewModel.shared.menuBarStatus
 

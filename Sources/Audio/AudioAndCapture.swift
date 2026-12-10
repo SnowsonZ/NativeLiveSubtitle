@@ -221,7 +221,7 @@ final class CoreAudioTapCapture: @unchecked Sendable {
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
-    private let tapQueue = DispatchQueue(label: "com.nativelivesubtitle.coreaudiotap", qos: .userInteractive)
+    private let tapQueue = DispatchQueue(label: "com.livesubtitle.coreaudiotap", qos: .userInteractive)
     private var isStopped = false
     private let stopLock = NSLock()
 
@@ -242,7 +242,7 @@ final class CoreAudioTapCapture: @unchecked Sendable {
             let selfObjIDs = Self.translatePIDToAudioObjectID(getpid()).map { [$0] } ?? []
             desc = CATapDescription(monoGlobalTapButExcludeProcesses: selfObjIDs)
         }
-        desc.name = "NativeLiveSubtitleTap"
+        desc.name = "LiveSubtitleTap"
         desc.isPrivate = true
         desc.muteBehavior = .unmuted
 
@@ -266,9 +266,9 @@ final class CoreAudioTapCapture: @unchecked Sendable {
         }
 
         // Create private aggregate device wrapping the tap
-        let aggUID = "com.local.NativeLiveSubtitle.tap.\(UUID().uuidString)"
+        let aggUID = "com.local.LiveSubtitle.tap.\(UUID().uuidString)"
         let aggDesc: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "NativeLiveSubtitle Audio Tap",
+            kAudioAggregateDeviceNameKey: "LiveSubtitle Audio Tap",
             kAudioAggregateDeviceUIDKey: aggUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,

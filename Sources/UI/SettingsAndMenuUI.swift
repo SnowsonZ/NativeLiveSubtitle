@@ -336,41 +336,34 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Seamless Translucent Sidebar Rail
+    // MARK: Seamless Translucent Sidebar Rail (Clean Single-Line macOS Pro Style)
 
     private var sidebarRail: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // App Brand Header (Clears macOS Traffic Lights)
+            // Compact App Brand Header (Clears macOS Traffic Lights, Never Wraps)
             HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.accentColor, Color.accentColor.opacity(0.72)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                if let appIcon = NSApp.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
                         .frame(width: 26, height: 26)
-                    Image(systemName: "captions.bubble.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text("LiveSubtitle")
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
-                    Text("v2.4 · Apple Silicon")
+                    Text("v2.4")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
             .padding(.horizontal, 14)
             .padding(.top, 38)
             .padding(.bottom, 16)
 
-            // Navigation Items
-            VStack(spacing: 3) {
+            // Crisp Single-Line Navigation Items (Zero Redundant Subtitle Noise)
+            VStack(spacing: 2) {
                 ForEach(SettingsSection.allCases) { section in
                     let active = viewModel.selectedSettingsSection == section
                     Button {
@@ -380,31 +373,22 @@ struct SettingsView: View {
                     } label: {
                         HStack(spacing: 9) {
                             Image(systemName: section.iconName)
-                                .font(.system(size: 13, weight: active ? .semibold : .medium))
+                                .font(.system(size: 13, weight: active ? .semibold : .regular))
                                 .foregroundStyle(active ? Color.accentColor : Color.secondary)
-                                .frame(width: 18)
-                            VStack(alignment: .leading, spacing: 0.5) {
-                                Text(section.rawValue)
-                                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-                                    .foregroundStyle(active ? Color.primary : Color.primary.opacity(0.82))
-                                Text(section.subtitle)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                                .frame(width: 18, alignment: .center)
+                            Text(section.rawValue)
+                                .font(.system(size: 13, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? Color.primary : Color.primary.opacity(0.80))
+                                .lineLimit(1)
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                        .frame(height: 32)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(active ? Color.accentColor.opacity(0.13) : Color.clear)
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(active ? Color.accentColor.opacity(0.12) : Color.clear)
                         )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(active ? Color.accentColor.opacity(0.24) : Color.clear, lineWidth: 0.7)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -413,36 +397,41 @@ struct SettingsView: View {
 
             Spacer()
 
-            // Live Control Footer Pill
-            VStack(spacing: 8) {
-                Divider().opacity(0.45)
-
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(viewModel.isRunning ? (viewModel.isSleeping ? Color.orange : Color.green) : Color.secondary.opacity(0.4))
-                        .frame(width: 7, height: 7)
-                    Text(viewModel.isRunning ? (viewModel.isSleeping ? "休眠中" : "监听中") : "已停止")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        viewModel.toggleRunning()
-                    } label: {
-                        Text(viewModel.isRunning ? "停止" : "启动")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(viewModel.isRunning ? .red : .accentColor)
-                    .controlSize(.mini)
-                    .clipShape(Capsule())
-                }
+            // Minimal Live Status Footer with Circular Play/Stop Control
+            Rectangle()
+                .fill(Color.primary.opacity(0.07))
+                .frame(height: 0.6)
                 .padding(.horizontal, 12)
-                .padding(.bottom, 12)
+
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(viewModel.isRunning ? (viewModel.isSleeping ? Color.orange : Color.green) : Color.secondary.opacity(0.4))
+                    .frame(width: 7, height: 7)
+                Text(viewModel.isRunning ? (viewModel.isSleeping ? "休眠中" : "监听中") : "已停止")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    viewModel.toggleRunning()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(viewModel.isRunning ? Color.red : Color.accentColor)
+                            .frame(width: 24, height: 24)
+                        Image(systemName: viewModel.isRunning ? "stop.fill" : "play.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .offset(x: viewModel.isRunning ? 0 : 0.7)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(viewModel.isRunning ? "停止监听 (⌥⌘S)" : "开始监听 (⌥⌘S)")
             }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 11)
         }
-        .frame(width: 176)
+        .frame(width: 162)
         .background(.ultraThinMaterial)
     }
 

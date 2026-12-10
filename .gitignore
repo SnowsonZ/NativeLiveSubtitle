@@ -1,5 +1,6 @@
-# Build & Distribution Artifacts
-NativeLiveSubtitle.app/
+# 构建与分发产物
+build/
+LiveSubtitle.app/
 *.zip
 *.dmg
 *.pkg

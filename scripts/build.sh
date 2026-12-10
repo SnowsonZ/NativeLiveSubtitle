@@ -1,26 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="NativeLiveSubtitle"
-APP_DIR="$ROOT_DIR/$APP_NAME.app"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_NAME="LiveSubtitle"
+BUILD_DIR="$ROOT_DIR/build"
+APP_DIR="$BUILD_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RES_DIR="$CONTENTS_DIR/Resources"
 FW_DIR="$CONTENTS_DIR/Frameworks"
 TRANSCRIBE_LIB_DIR="${TRANSCRIBE_LIB_DIR:-/tmp/transcribe-metal/transcribe-native-macos-arm64-metal}"
 
-echo "==> [1/6] Compiling Swift sources (v2.4 Ultra-Low-Latency VAD-Metal + Floating HUD Toolbar)..."
+echo "==> [1/6] 编译 Swift 源码 (v2.4 Ultra-Low-Latency VAD-Metal + 悬浮控制栏)..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR" "$FW_DIR"
 
 SDK_PATH="$(xcrun --show-sdk-path)"
+SWIFT_SOURCES=()
+while IFS= read -r src; do
+  SWIFT_SOURCES+=("$src")
+done < <(find "$ROOT_DIR/Sources" -name '*.swift' | sort)
+
 swiftc \
   -O \
   -parse-as-library \
   -sdk "$SDK_PATH" \
   -target arm64-apple-macosx26.0 \
-  "$ROOT_DIR"/Sources/*.swift \
+  "${SWIFT_SOURCES[@]}" \
   -framework SwiftUI \
   -framework AppKit \
   -framework Speech \
@@ -35,19 +41,19 @@ swiftc \
   -framework Carbon \
   -o "$MACOS_DIR/$APP_NAME"
 
-echo "==> [2/6] Embedding libtranscribe dylibs..."
+echo "==> [2/6] 嵌入 libtranscribe 动态库..."
 if [[ -d "$TRANSCRIBE_LIB_DIR" ]]; then
   cp "$TRANSCRIBE_LIB_DIR"/*.dylib "$FW_DIR/"
-  echo "    Embedded $(ls "$FW_DIR"/*.dylib | wc -l | tr -d ' ') GGML/transcribe dylibs into Contents/Frameworks/"
+  echo "    已嵌入 $(ls "$FW_DIR"/*.dylib | wc -l | tr -d ' ') 个 GGML/transcribe 动态库至 Contents/Frameworks/"
 else
-  echo "    WARNING: $TRANSCRIBE_LIB_DIR not found; Qwen3-ASR engine will be unavailable."
+  echo "    警告: 未找到 $TRANSCRIBE_LIB_DIR，Qwen3-ASR 引擎将不可用。"
 fi
 
-echo "==> [3/6] Preparing AppIcon.icns..."
-if [[ -f "$ROOT_DIR/AppIcon.icns" ]]; then
-  cp "$ROOT_DIR/AppIcon.icns" "$RES_DIR/AppIcon.icns"
-elif [[ -d "$ROOT_DIR/AppIcon.iconset" ]]; then
-  python3 - "$ROOT_DIR/AppIcon.iconset" "$RES_DIR/AppIcon.icns" <<'PY'
+echo "==> [3/6] 准备应用图标 Resources/AppIcon.icns..."
+if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
+  cp "$ROOT_DIR/Resources/AppIcon.icns" "$RES_DIR/AppIcon.icns"
+elif [[ -d "$BUILD_DIR/AppIcon.iconset" ]]; then
+  python3 - "$BUILD_DIR/AppIcon.iconset" "$RES_DIR/AppIcon.icns" <<'PY'
 import os, struct, sys
 iconset, out_path = sys.argv[1], sys.argv[2]
 mapping = [
@@ -72,7 +78,8 @@ body = b"".join(chunks)
 with open(out_path, "wb") as f:
     f.write(b"icns" + struct.pack(">I", len(body) + 8) + body)
 PY
-  cp "$RES_DIR/AppIcon.icns" "$ROOT_DIR/AppIcon.icns"
+  mkdir -p "$ROOT_DIR/Resources"
+  cp "$RES_DIR/AppIcon.icns" "$ROOT_DIR/Resources/AppIcon.icns"
 fi
 
 echo "==> [4/6] Writing Info.plist (v2.4, MenuBar LSUIElement)..."
@@ -84,17 +91,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
-    <string>NativeLiveSubtitle</string>
+    <string>LiveSubtitle</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.local.NativeLiveSubtitle</string>
+    <string>com.local.LiveSubtitle</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>NativeLiveSubtitle</string>
+    <string>LiveSubtitle</string>
     <key>CFBundleDisplayName</key>
-    <string>NativeLiveSubtitle</string>
+    <string>LiveSubtitle</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -138,10 +145,10 @@ else
 fi
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
-echo "==> [6/6] Exporting to /tmp/NativeLiveSubtitle.app & /tmp/NativeLiveSubtitle.zip..."
-rm -rf /tmp/NativeLiveSubtitle.app /tmp/NativeLiveSubtitle.zip
-cp -R "$APP_DIR" /tmp/NativeLiveSubtitle.app
-(cd /tmp && ditto -c -k --sequesterRsrc --keepParent NativeLiveSubtitle.app NativeLiveSubtitle.zip)
+echo "==> [6/6] Exporting to /tmp/LiveSubtitle.app & /tmp/LiveSubtitle.zip..."
+rm -rf /tmp/LiveSubtitle.app /tmp/LiveSubtitle.zip
+cp -R "$APP_DIR" /tmp/LiveSubtitle.app
+(cd /tmp && ditto -c -k --sequesterRsrc --keepParent LiveSubtitle.app LiveSubtitle.zip)
 
-ls -lh /tmp/NativeLiveSubtitle.zip "$MACOS_DIR/$APP_NAME" "$FW_DIR"
+ls -lh /tmp/LiveSubtitle.zip "$MACOS_DIR/$APP_NAME" "$FW_DIR"
 echo "==> Build v2.4 (Ultra-Low-Latency VAD-Metal + Floating HUD Toolbar) complete!"

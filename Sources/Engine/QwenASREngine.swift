@@ -159,7 +159,7 @@ final class QwenASREngine: @unchecked Sendable {
     private var lastVADProbCount: Int = 0
     let usingSileroVAD: Bool
 
-    private let inferenceQueue = DispatchQueue(label: "com.nativelivesubtitle.qwen3asr.infer", qos: .userInitiated)
+    private let inferenceQueue = DispatchQueue(label: "com.livesubtitle.qwen3asr.infer", qos: .userInitiated)
     private let bufferLock = NSLock()
     private let fallbackConverter: AudioBufferConverter
 
