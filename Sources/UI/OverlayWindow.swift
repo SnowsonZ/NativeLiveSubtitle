@@ -86,6 +86,7 @@ final class OverlayWindowController: NSObject, NSWindowDelegate {
     private var isProgrammaticFrameChange: Bool = false
     private var isUserDragging: Bool = false
     private var isUserResizing: Bool = false
+    private var isSyncingWidthFromPanel: Bool = false
     private var isRawCommandHeld: Bool = false
     private var lastManualMoveTime: Date = .distantPast
     private var lastLayoutSignature: String = ""
@@ -149,6 +150,7 @@ final class OverlayWindowController: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
         self.panel = panel
 
+        syncWidthForMaxSubtitleWidth(expandOnly: true)
         updateMouseInteractivity()
         reportNormalizedRect()
         installCommandKeyMonitors()
@@ -209,6 +211,37 @@ final class OverlayWindowController: NSObject, NSWindowDelegate {
         panel.setFrame(target, display: true, animate: true)
         isProgrammaticFrameChange = false
         saveFrame(target, for: screen)
+        reportNormalizedRect()
+    }
+
+    func syncWidthForMaxSubtitleWidth(expandOnly: Bool = false) {
+        guard let panel, let vm = viewModel else { return }
+        guard !isUserDragging, !isUserResizing, !isProgrammaticFrameChange, !isSyncingWidthFromPanel else { return }
+
+        let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let baseFrame = isAvoidingPlayerBar ? restingFrame : panel.frame
+        let desiredWidth = min(max(392, CGFloat(vm.maxSubtitleWidth) + 72), visibleFrame.width - 40)
+
+        if expandOnly && baseFrame.width >= desiredWidth { return }
+        guard abs(desiredWidth - baseFrame.width) >= 2 else { return }
+
+        var newResting = baseFrame
+        let centeredX = baseFrame.midX - desiredWidth / 2
+        newResting.origin.x = min(max(visibleFrame.minX + 20, centeredX), visibleFrame.maxX - desiredWidth - 20)
+        newResting.size.width = desiredWidth
+        restingFrame = newResting
+
+        var appliedFrame = newResting
+        if isAvoidingPlayerBar {
+            appliedFrame.origin.y = min(visibleFrame.maxY - appliedFrame.height - 12, appliedFrame.origin.y + 68)
+        }
+
+        lastLayoutSignature = ""
+        isProgrammaticFrameChange = true
+        panel.setFrame(appliedFrame, display: true, animate: false)
+        isProgrammaticFrameChange = false
+        saveFrame(newResting, for: panel.screen)
         reportNormalizedRect()
     }
 
@@ -303,6 +336,7 @@ final class OverlayWindowController: NSObject, NSWindowDelegate {
         restingFrame = panel.frame
         isAvoidingPlayerBar = false
         lastManualMoveTime = Date()
+        syncMaxSubtitleWidthFromPanel(panel)
         saveFrame(panel.frame, for: panel.screen)
         reportNormalizedRect()
     }
@@ -317,9 +351,19 @@ final class OverlayWindowController: NSObject, NSWindowDelegate {
         restingFrame = panel.frame
         isAvoidingPlayerBar = false
         lastManualMoveTime = Date()
+        syncMaxSubtitleWidthFromPanel(panel)
         saveFrame(panel.frame, for: panel.screen)
         reportNormalizedRect()
         evaluateCommandTakeover()
+    }
+
+    private func syncMaxSubtitleWidthFromPanel(_ panel: NSPanel) {
+        guard let vm = viewModel else { return }
+        let derived = max(320.0, min(960.0, Double(round(panel.frame.width - 72))))
+        guard abs(vm.maxSubtitleWidth - derived) >= 1 else { return }
+        isSyncingWidthFromPanel = true
+        vm.maxSubtitleWidth = derived
+        isSyncingWidthFromPanel = false
     }
 
     // MARK: - Command Key Instant Takeover (Scoped to Subtitle Area Only)
@@ -781,28 +825,18 @@ struct SubtitleOverlayView: View {
                 }
 
                 if hasPrimary {
-                    VStack(alignment: .leading, spacing: 4) {
-                        // Top slot: previous finalized sentence (dims to 62% only when a new active sentence is below)
-                        if !primaryConfirmed.isEmpty {
-                            Text(primaryConfirmed)
-                                .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
-                                .foregroundStyle(warmWhite.opacity(primaryVolatile.isEmpty ? 1.0 : 0.62))
-                                .lineSpacing(CGFloat(viewModel.fontSize) * 0.28)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        // Bottom slot: active streaming sentence (100% locked prefix + 70% settling tail)
-                        if !primaryVolatile.isEmpty {
-                            buildStabilizedVolatileText(lockedPrefix: lockedPrefix, activeTail: activeTail, warmWhite: warmWhite)
-                                .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
-                                .lineSpacing(CGFloat(viewModel.fontSize) * 0.28)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+                    buildSingleUtterancePrimaryText(
+                        confirmed: primaryConfirmed,
+                        volatile: primaryVolatile,
+                        lockedPrefix: lockedPrefix,
+                        activeTail: activeTail,
+                        warmWhite: warmWhite
+                    )
+                    .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
+                    .lineSpacing(CGFloat(viewModel.fontSize) * 0.28)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .shadow(color: .black.opacity(0.95), radius: 1.4, x: 0, y: 1)
                     .shadow(color: .black.opacity(0.62), radius: 7, x: 0, y: 2)
                 }
@@ -814,6 +848,21 @@ struct SubtitleOverlayView: View {
             .frame(maxWidth: stageWidth + 44, alignment: .center)
             .transaction { $0.animation = nil }
         }
+    }
+
+    private func buildSingleUtterancePrimaryText(
+        confirmed: String,
+        volatile: String,
+        lockedPrefix: String,
+        activeTail: String,
+        warmWhite: Color
+    ) -> Text {
+        // Keep the previous finalized sentence anchored at x=0 until the next sentence's first
+        // readable translation lands, then swap in-place so the reading focus never jumps horizontally.
+        if volatile.isEmpty {
+            return Text(confirmed).foregroundStyle(warmWhite)
+        }
+        return buildStabilizedVolatileText(lockedPrefix: lockedPrefix, activeTail: activeTail, warmWhite: warmWhite)
     }
 
     private func buildStabilizedVolatileText(lockedPrefix: String, activeTail: String, warmWhite: Color) -> Text {

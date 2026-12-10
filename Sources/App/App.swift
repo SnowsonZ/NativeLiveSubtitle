@@ -120,7 +120,13 @@ final class SubtitleViewModel: ObservableObject {
 
     // MARK: Typography & Layout Settings (Screenshot Defaults)
     @Published var fontSize: Double = 16 { didSet { saveSettings(); overlayController.adjustHeightIfNeeded() } }
-    @Published var maxSubtitleWidth: Double = 400 { didSet { saveSettings(); overlayController.adjustHeightIfNeeded() } }
+    @Published var maxSubtitleWidth: Double = 400 {
+        didSet {
+            saveSettings()
+            overlayController.syncWidthForMaxSubtitleWidth()
+            overlayController.adjustHeightIfNeeded()
+        }
+    }
     @Published var subtitleFont: SubtitleFontFamily = .system { didSet { saveSettings(); overlayController.adjustHeightIfNeeded() } }
     @Published var backgroundOpacity: Double = 0.24 { didSet { saveSettings() } }
     @Published var autoAdjustHeight: Bool = true { didSet { saveSettings(); overlayController.adjustHeightIfNeeded() } }
@@ -253,19 +259,16 @@ final class SubtitleViewModel: ObservableObject {
     }
 
     var renderedPrimaryFullText: String {
-        let c = confirmedPrimaryText
         let v = volatilePrimaryText
-        if c.isEmpty { return v }
-        if v.isEmpty { return c }
-        return "\(c) \(v)"
+        return v.isEmpty ? confirmedPrimaryText : v
     }
 
     var renderedSecondaryFullText: String {
-        let c = confirmedSourceText
-        let v = volatileSourceText
-        if c.isEmpty { return v }
-        if v.isEmpty { return c }
-        return "\(c) \(v)"
+        if displayMode == .bilingual && !isSameLanguageAsTarget {
+            // Keep bilingual source line synchronized with the active translation so both switch in lockstep.
+            return volatileTranslatedText.isEmpty ? confirmedSourceText : volatileSourceText
+        }
+        return volatileSourceText.isEmpty ? confirmedSourceText : volatileSourceText
     }
 
     // MARK: Init & Bootstrap
@@ -1056,30 +1059,6 @@ final class SubtitleViewModel: ObservableObject {
         guard isRunning else { return }
         lastASRLatencyMs = latencyMs
 
-        var selectedLang: AppLanguage
-        switch sourceMode {
-        case .fixed(let fixedLang):
-            selectedLang = fixedLang
-        case .auto:
-            if let d = detectedLang {
-                selectedLang = d
-            } else {
-                selectedLang = activeSourceLang ?? ((targetLanguage == .zh) ? .en : .zh)
-            }
-            // Script-sanity guard: prevent a brief ASR language-tag glitch from misclassifying
-            // foreign text (e.g. English/Korean/Japanese) as targetLanguage and bypassing translation.
-            if selectedLang == targetLanguage && !Self.scriptMatchesTarget(text: text, target: targetLanguage) {
-                selectedLang = Self.fallbackForeignLanguage(for: text, excluding: targetLanguage)
-            }
-            if activeSourceLang != selectedLang {
-                activeSourceLang = selectedLang
-                detectedLanguage = selectedLang
-                refreshTranslationConfiguration()
-            }
-        }
-
-        lastTextActivityDate = Date()
-        if isSilenceFaded { isSilenceFaded = false }
         let now = CFAbsoluteTimeGetCurrent()
 
         // Expire stale incomplete-sentence prefix after 2.4s of silence or once it's already long.
@@ -1101,19 +1080,50 @@ final class SubtitleViewModel: ObservableObject {
         let stitched = incompleteSentencePrefix.isEmpty ? text : Self.stitchClauses(incompleteSentencePrefix, text)
         let trimmed = trimToDisplayWindow(stitched, maxChars: Self.recommendedDisplayMaxChars(for: stitched))
 
-        if isFinal {
-            confirmedClearTask?.cancel()
-            confirmedClearTask = nil
-            // Hard guard against isolated 1-word/1-char noise hallucinations (e.g. "是。", "四。", "Et."):
-            // never let a noise pop wipe out the previous finalized sentence in the top slot.
-            if Self.isNoiseOrIsolatedFragment(trimmed) {
+        // Reject isolated 1-char/1-word noise pops BEFORE updating detectedLanguage,
+        // so a stray noise hallucination (e.g. "是。" / "嗯。") cannot flip the language badge
+        // or revert the previous finalized translation back to raw source text.
+        if Self.isNoiseOrIsolatedFragment(trimmed) {
+            if isFinal {
+                confirmedClearTask?.cancel()
+                confirmedClearTask = nil
                 volatileSourceText = ""
                 volatileTranslatedText = ""
                 resetVolatilePrefixStabilizer()
                 incompleteSentencePrefix = ""
                 overlayController.adjustHeightIfNeeded()
-                return
             }
+            return
+        }
+
+        var selectedLang: AppLanguage
+        switch sourceMode {
+        case .fixed(let fixedLang):
+            selectedLang = fixedLang
+        case .auto:
+            if let d = detectedLang {
+                selectedLang = d
+            } else {
+                selectedLang = activeSourceLang ?? ((targetLanguage == .zh) ? .en : .zh)
+            }
+            // Script-sanity guard: prevent a brief ASR language-tag glitch from misclassifying
+            // foreign text (e.g. English/Korean/Japanese) as targetLanguage and bypassing translation.
+            if selectedLang == targetLanguage && !Self.scriptMatchesTarget(text: trimmed, target: targetLanguage) {
+                selectedLang = Self.fallbackForeignLanguage(for: trimmed, excluding: targetLanguage)
+            }
+            if activeSourceLang != selectedLang {
+                activeSourceLang = selectedLang
+                detectedLanguage = selectedLang
+                refreshTranslationConfiguration()
+            }
+        }
+
+        lastTextActivityDate = Date()
+        if isSilenceFaded { isSilenceFaded = false }
+
+        if isFinal {
+            confirmedClearTask?.cancel()
+            confirmedClearTask = nil
 
             // Keep short fragments anchored in the bottom volatile slot while awaiting continuation
             // so the previous full sentence stays uninterrupted in the top slot.

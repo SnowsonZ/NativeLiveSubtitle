@@ -519,14 +519,21 @@ struct SettingsView: View {
 
                     Spacer(minLength: 6)
 
+                    let previewMaxWidth: CGFloat = {
+                        let ratio = max(0, min(1, (viewModel.maxSubtitleWidth - 320) / (960 - 320)))
+                        return 220 + CGFloat(ratio) * 300
+                    }()
+
                     VStack(spacing: 3) {
                         if viewModel.displayMode == .bilingual {
-                            Text("So I just wanted to ask if this feels smoother to read.")
+                            Text("So I just wanted to ask if this feels much smoother to follow as captions wrap.")
                                 .font(viewModel.subtitleFont.makeFont(size: max(11.5, viewModel.fontSize - 4), weight: .regular))
                                 .foregroundStyle(Color.white.opacity(0.75))
                                 .multilineTextAlignment(.center)
                         }
-                        Text(viewModel.displayMode == .sourceOnly ? "So I just wanted to ask if this feels smoother to read." : "所以，我只是想问问这样一整句连贯显示是不是顺畅多了。")
+                        Text(viewModel.displayMode == .sourceOnly
+                             ? "So I just wanted to ask if this feels much smoother to follow as captions wrap."
+                             : "所以，我只是想问问这样一整句连贯显示，在调整单行最大宽度时折行是不是顺畅多了。")
                             .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
                             .foregroundStyle(Color(red: 0.965, green: 0.965, blue: 0.949))
                             .multilineTextAlignment(.center)
@@ -535,7 +542,7 @@ struct SettingsView: View {
                     }
                     .padding(.horizontal, viewModel.textHuggingBackdrop ? 14 : 20)
                     .padding(.vertical, viewModel.textHuggingBackdrop ? 7 : 9)
-                    .frame(maxWidth: viewModel.textHuggingBackdrop ? nil : min(CGFloat(viewModel.maxSubtitleWidth), 490))
+                    .frame(maxWidth: viewModel.textHuggingBackdrop ? nil : previewMaxWidth)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(Color.black.opacity(viewModel.backgroundOpacity))
@@ -544,7 +551,7 @@ struct SettingsView: View {
                                     .strokeBorder(Color.white.opacity(viewModel.backgroundOpacity > 0.2 ? 0.11 : 0), lineWidth: 0.5)
                             )
                     )
-                    .frame(maxWidth: min(CGFloat(viewModel.maxSubtitleWidth), 490))
+                    .frame(maxWidth: previewMaxWidth)
                     .padding(.bottom, 13)
                     .padding(.horizontal, 14)
                 }
