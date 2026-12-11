@@ -15,9 +15,7 @@ struct LLMTranslationConfig: Sendable, Equatable {
               components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil else { return nil }
 
-        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
-        let isLoopback = host == "localhost" || host == "[::1]" || host == "::1"
-            || (octets.count == 4 && octets.first == "127" && octets.allSatisfy { UInt8($0) != nil })
+        let isLoopback = Self.isLoopbackHost(host)
         let scheme = hasScheme ? components.scheme?.lowercased() : (isLoopback ? "http" : "https")
         guard scheme == "https" || (scheme == "http" && isLoopback) else { return nil }
 
@@ -30,6 +28,17 @@ struct LLMTranslationConfig: Sendable, Equatable {
         while path.hasSuffix("/") { path.removeLast() }
         components.percentEncodedPath = path.hasSuffix("/chat/completions") ? path : path + "/chat/completions"
         return components.url
+    }
+
+    var isLocalEndpoint: Bool {
+        guard let host = endpoint.host?.lowercased() else { return false }
+        return Self.isLoopbackHost(host)
+    }
+
+    private static func isLoopbackHost(_ host: String) -> Bool {
+        if host == "localhost" || host == "[::1]" || host == "::1" { return true }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        return octets.count == 4 && octets.first == "127" && octets.allSatisfy { UInt8($0) != nil }
     }
 }
 
@@ -45,7 +54,7 @@ private final class TranslationSessionDelegate: NSObject, URLSessionTaskDelegate
     }
 }
 
-/// Lightweight, HTTP/2 keep-alive OpenAI-compatible translator with rolling 2-sentence context.
+/// Lightweight, HTTP/2 keep-alive OpenAI-compatible translator with rolling 3-sentence context.
 /// Works seamlessly with local llama-server / Ollama / MLX-LM and cloud APIs (Gemini Flash-Lite, DeepSeek, OpenAI).
 actor OpenAICompatibleTranslator {
     private struct HistoryScope: Equatable {
@@ -56,7 +65,7 @@ actor OpenAICompatibleTranslator {
     private let session: URLSession
     private var historyScope: HistoryScope?
     private var recentHistory: [(source: String, target: String)] = []
-    private let maxHistoryCount = 2
+    private let maxHistoryCount = 3
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
@@ -87,37 +96,66 @@ actor OpenAICompatibleTranslator {
             throw NSError(domain: "LLMTranslator", code: -2, userInfo: [NSLocalizedDescriptionKey: "请填写模型名称"])
         }
 
-        var systemPrompt = """
-        You are a real-time live subtitle translator translating from \(sourceLang.englishPromptName) to natural, idiomatic \(targetLang.englishPromptName).
-        Rules:
-        - Output ONLY the translated subtitle line, with zero explanations, notes, quotes, or markdown.
-        - Keep phrasing concise, conversational, and faithful to the speaker's tone.
-        - Preserve proper nouns and technical terms naturally.
-        """
-
         let scope = contextID.map { HistoryScope(endpoint: config.endpoint, contextID: $0) }
         if let scope, scope != historyScope {
             historyScope = scope
             recentHistory.removeAll()
         }
-        if scope != nil, !recentHistory.isEmpty {
-            let ctxLines = recentHistory.map { "Prev: \($0.source) => \($0.target)" }.joined(separator: "\n")
-            systemPrompt += "\nRecent subtitle context for pronoun/term consistency:\n\(ctxLines)"
+        let history = (scope != nil) ? recentHistory : []
+        let lowerModel = modelName.lowercased()
+        let isHYMT = lowerModel.contains("hy-mt") || lowerModel.contains("hunyuan")
+        let isTranslateGemma = lowerModel.contains("translategemma")
+
+        let messages: [[String: String]]
+        if isHYMT {
+            messages = Self.buildHYMTMessages(
+                text: cleanText,
+                sourceLang: sourceLang,
+                targetLang: targetLang,
+                history: history
+            )
+        } else if isTranslateGemma {
+            messages = Self.buildTranslateGemmaMessages(
+                text: cleanText,
+                targetLang: targetLang,
+                history: history
+            )
+        } else {
+            // Keep system prompt 100% static so local servers (llama-server / Ollama / MLX)
+            // can reuse the KV cache prefix across every subtitle turn.
+            let staticSystemPrompt = """
+            You are a real-time live subtitle translator translating from \(sourceLang.englishPromptName) to natural, idiomatic \(targetLang.englishPromptName).
+            Rules:
+            - Output ONLY the translated subtitle line, with zero explanations, notes, quotes, or markdown.
+            - Keep phrasing concise, conversational, and faithful to the speaker's tone.
+            - Maintain consistent terminology and pronouns with prior turns.
+            """
+            var built: [[String: String]] = [["role": "system", "content": staticSystemPrompt]]
+            for turn in history {
+                built.append(["role": "user", "content": turn.source])
+                built.append(["role": "assistant", "content": turn.target])
+            }
+            built.append(["role": "user", "content": cleanText])
+            messages = built
         }
 
         var payload: [String: Any] = [
             "model": modelName,
             "temperature": 0.1,
-            "max_tokens": 180,
+            "max_tokens": 128,
             "stream": false,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": cleanText]
-            ]
+            "messages": messages
         ]
 
+        if isHYMT {
+            payload["top_p"] = 0.6
+        }
+        // Only send llama.cpp-specific KV cache flag to local loopback servers
+        if config.isLocalEndpoint {
+            payload["cache_prompt"] = true
+        }
         // Disable thinking tokens on Qwen3 / Ollama models if supported so latency stays low
-        if modelName.lowercased().contains("qwen3") {
+        if lowerModel.contains("qwen3") {
             payload["think"] = false
         }
 
@@ -160,6 +198,52 @@ actor OpenAICompatibleTranslator {
             }
         }
         return (cleanedOutput, latencyMs)
+    }
+
+    /// Official Tencent HY-MT1.5 prompt template (supports zero-explanation & contextual translation).
+    private static func buildHYMTMessages(
+        text: String,
+        sourceLang: AppLanguage,
+        targetLang: AppLanguage,
+        history: [(source: String, target: String)]
+    ) -> [[String: String]] {
+        let involvesChinese = (sourceLang == .zh || targetLang == .zh)
+        let prompt: String
+        if involvesChinese {
+            let targetName = targetLang.chinesePromptName
+            if history.isEmpty {
+                prompt = "将以下文本翻译为\(targetName)，注意只需要输出翻译后的结果，不要额外解释：\n\n\(text)"
+            } else {
+                let ctx = history.map { "\($0.source)（\($0.target)）" }.joined(separator: "\n")
+                prompt = "\(ctx)\n参考上面的信息，把下面的文本翻译成\(targetName)，注意不需要翻译上文，也不要额外解释：\n\n\(text)"
+            }
+        } else {
+            let targetName = targetLang.englishPromptName
+            if history.isEmpty {
+                prompt = "Translate the following segment into \(targetName), without additional explanation.\n\n\(text)"
+            } else {
+                let ctx = history.map { $0.source }.joined(separator: " ")
+                prompt = "Context: \(ctx)\nTranslate ONLY the following segment into \(targetName), without additional explanation.\n\n\(text)"
+            }
+        }
+        return [["role": "user", "content": prompt]]
+    }
+
+    /// Compact user-turn prompt for TranslateGemma (avoids system role overhead).
+    private static func buildTranslateGemmaMessages(
+        text: String,
+        targetLang: AppLanguage,
+        history: [(source: String, target: String)]
+    ) -> [[String: String]] {
+        let targetName = targetLang.englishPromptName
+        let prompt: String
+        if history.isEmpty {
+            prompt = "Translate the following subtitle into natural \(targetName). Reply with ONLY the translation.\nText: \(text)"
+        } else {
+            let ctx = history.map { "\($0.source) => \($0.target)" }.joined(separator: "\n")
+            prompt = "Previous subtitles (for terminology consistency, do NOT translate):\n\(ctx)\n\nTranslate the following subtitle into natural \(targetName). Reply with ONLY the translation.\nText: \(text)"
+        }
+        return [["role": "user", "content": prompt]]
     }
 
     private static func stripThinkingAndQuotes(_ raw: String) -> String {

@@ -59,6 +59,17 @@ enum AppLanguage: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
+    var chinesePromptName: String {
+        switch self {
+        case .zh: return "中文"
+        case .en: return "英语"
+        case .ko: return "韩语"
+        case .ja: return "日语"
+        case .de: return "德语"
+        case .it: return "意大利语"
+        }
+    }
+
     var speechLocale: Locale { Locale(identifier: rawValue) }
 
     var translationLanguage: Locale.Language {
