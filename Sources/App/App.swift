@@ -194,8 +194,14 @@ final class SubtitleViewModel: ObservableObject {
     private var incompleteSentenceUpdatedAt: CFAbsoluteTime = 0
     private var previousVolatileCandidate: String = ""
     private var lastVolatileRawTranslation: String = ""
+    private struct ConfirmedSegment {
+        let id: UUID
+        var text: String
+    }
+
     private var confirmedSourceSegments: [String] = []
-    private var confirmedTranslatedSegments: [String] = []
+    private var confirmedTranslatedSegments: [ConfirmedSegment] = []
+    private var retiredTranslatedSegmentIDs: Set<UUID> = []
 
     private let llmTranslator = OpenAICompatibleTranslator()
     private let llmCredentials = LLMCredentialStore()
@@ -857,6 +863,7 @@ final class SubtitleViewModel: ObservableObject {
 
         confirmedSourceSegments.removeAll()
         confirmedTranslatedSegments.removeAll()
+        retiredTranslatedSegmentIDs.removeAll()
         resetRollUpAnimation()
         lockedVolatileTranslatedPrefix = ""
         previousVolatileCandidate = ""
@@ -1064,9 +1071,9 @@ final class SubtitleViewModel: ObservableObject {
 
         let now = CFAbsoluteTimeGetCurrent()
 
-        // Expire stale incomplete-sentence prefix after 2.4s of silence or once it's already long.
-        // Promote any pending short fragment into the 2-line confirmed page before starting a fresh sentence.
-        if !incompleteSentencePrefix.isEmpty && ((now - incompleteSentenceUpdatedAt) > 2.4 || incompleteSentencePrefix.count > 75) {
+        // Expire stale incomplete-sentence prefix after 1.4s of silence or once it's already long.
+        // Promote any pending fragment into the 2-line confirmed page before starting a fresh sentence.
+        if !incompleteSentencePrefix.isEmpty && ((now - incompleteSentenceUpdatedAt) > 1.4 || incompleteSentencePrefix.count > 65) {
             if !volatileSourceText.isEmpty {
                 commitConfirmedSource(volatileSourceText)
                 let promotedTranslation = lastVolatileRawTranslation.isEmpty ? volatileTranslatedText : lastVolatileRawTranslation
@@ -1126,10 +1133,13 @@ final class SubtitleViewModel: ObservableObject {
         }
 
         if isFinal {
-            // Keep short fragments anchored in the active volatile slot while awaiting continuation
-            // so the accumulated 2-line page stays uninterrupted.
+            // Hold incomplete mid-clause pauses (short fragment, or missing terminal punctuation
+            // under ~48 chars / ending with a dangling word like "can" or "because") so the clause
+            // finishes before being translated as a standalone sentence.
             let isShortFragment = Self.isShortFragment(trimmed)
-            if isShortFragment && trimmed.count < 40 {
+            let isIncompleteClause = !Self.endsWithTerminalPunctuation(trimmed)
+                && (trimmed.count < 48 || Self.endsWithDanglingModifier(trimmed))
+            if (isShortFragment || isIncompleteClause) && trimmed.count < 60 {
                 incompleteSentencePrefix = Self.stripTrailingPeriod(trimmed)
                 incompleteSentenceUpdatedAt = now
                 let wasEmpty = volatileSourceText.isEmpty
@@ -1216,12 +1226,12 @@ final class SubtitleViewModel: ObservableObject {
         // Deduplicate 1-3 overlapping words caused by rolling audio overlap
         let pWords = p.split(separator: " ")
         let nWords = n.split(separator: " ")
-        if pWords.count >= 2 && nWords.count >= 2 {
+        if !pWords.isEmpty && !nWords.isEmpty {
             let maxOverlap = min(3, min(pWords.count, nWords.count))
             for k in stride(from: maxOverlap, through: 1, by: -1) {
                 let tail = pWords.suffix(k).map { $0.lowercased().trimmingCharacters(in: .punctuationCharacters) }
                 let head = nWords.prefix(k).map { $0.lowercased().trimmingCharacters(in: .punctuationCharacters) }
-                if tail == head {
+                if tail == head && tail.allSatisfy({ !$0.isEmpty }) {
                     let rest = nWords.dropFirst(k).joined(separator: " ")
                     return rest.isEmpty ? p : "\(p) \(rest)"
                 }
@@ -1230,7 +1240,19 @@ final class SubtitleViewModel: ObservableObject {
 
         let lastScalar = p.unicodeScalars.last?.value ?? 0
         let isCJK = (0x4E00...0x9FFF).contains(lastScalar) || (0x3040...0x30FF).contains(lastScalar)
-        return isCJK ? "\(p)\(n)" : "\(p) \(n)"
+        if isCJK {
+            let maxCharOverlap = min(4, min(p.count, n.count))
+            if maxCharOverlap >= 1 {
+                for k in stride(from: maxCharOverlap, through: 1, by: -1) {
+                    if p.suffix(k) == n.prefix(k) {
+                        let rest = String(n.dropFirst(k))
+                        return rest.isEmpty ? p : "\(p)\(rest)"
+                    }
+                }
+            }
+            return "\(p)\(n)"
+        }
+        return "\(p) \(n)"
     }
 
     private static func scriptCounts(in text: String) -> (han: Int, kana: Int, hangul: Int, latin: Int) {
@@ -1649,6 +1671,7 @@ final class SubtitleViewModel: ObservableObject {
     private func clearConfirmedPage() {
         confirmedSourceSegments.removeAll()
         confirmedTranslatedSegments.removeAll()
+        retiredTranslatedSegmentIDs.removeAll()
         confirmedSourceText = ""
         confirmedTranslatedText = ""
         resetRollUpAnimation()
@@ -1671,7 +1694,7 @@ final class SubtitleViewModel: ObservableObject {
             guardLoops += 1
             let rolledTranslated = dropFirstVisualLine(from: confirmedTranslatedText, fontSize: fSize, lineSpacing: lSpacing)
             confirmedTranslatedText = rolledTranslated.remaining
-            confirmedTranslatedSegments = rolledTranslated.remaining.isEmpty ? [] : [rolledTranslated.remaining]
+            trimTranslatedSegments(toMatchRemaining: rolledTranslated.remaining)
 
             let rolledSource = dropFirstVisualLine(from: confirmedSourceText, fontSize: secSize, lineSpacing: 3)
             confirmedSourceText = rolledSource.remaining
@@ -1684,6 +1707,58 @@ final class SubtitleViewModel: ObservableObject {
         }
         if let dropped = firstDroppedPrimary {
             triggerPrimaryRollUp(dropped: dropped)
+        }
+    }
+
+    /// Drops leading characters from `confirmedTranslatedSegments` to match a rolled-up `remaining` string
+    /// while preserving the `UUID` of every segment that is still visible on screen.
+    private func trimTranslatedSegments(toMatchRemaining remaining: String) {
+        let target = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.isEmpty {
+            for seg in confirmedTranslatedSegments {
+                retiredTranslatedSegmentIDs.insert(seg.id)
+            }
+            confirmedTranslatedSegments.removeAll()
+            return
+        }
+        var current = confirmedTranslatedSegments
+        while !current.isEmpty {
+            let joined = Self.joinSegmentList(current.map(\.text))
+            if joined == target {
+                confirmedTranslatedSegments = current
+                return
+            }
+            if joined.count <= target.count {
+                break
+            }
+            if current.count >= 2 {
+                let withoutFirst = Self.joinSegmentList(current.dropFirst().map(\.text))
+                if withoutFirst.count >= target.count && withoutFirst.hasSuffix(target) {
+                    retiredTranslatedSegmentIDs.insert(current.removeFirst().id)
+                    continue
+                }
+            }
+            let overflow = joined.count - target.count
+            let firstText = current[0].text
+            if overflow >= firstText.count {
+                retiredTranslatedSegmentIDs.insert(current.removeFirst().id)
+            } else {
+                let sliced = String(firstText.dropFirst(overflow)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if sliced.isEmpty {
+                    retiredTranslatedSegmentIDs.insert(current.removeFirst().id)
+                } else {
+                    current[0].text = sliced
+                }
+                break
+            }
+        }
+        if current.isEmpty {
+            confirmedTranslatedSegments = [ConfirmedSegment(id: UUID(), text: target)]
+        } else {
+            confirmedTranslatedSegments = current
+        }
+        if retiredTranslatedSegmentIDs.count > 64 {
+            retiredTranslatedSegmentIDs.removeAll()
         }
     }
 
@@ -1718,15 +1793,28 @@ final class SubtitleViewModel: ObservableObject {
         }
     }
 
-    private func commitConfirmedTranslation(_ text: String, replacingLast: Bool = false) {
+    @discardableResult
+    private func commitConfirmedTranslation(_ text: String, segmentID: UUID = UUID()) -> UUID {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if replacingLast && !confirmedTranslatedSegments.isEmpty {
-            confirmedTranslatedSegments[confirmedTranslatedSegments.count - 1] = trimmed
+        guard !trimmed.isEmpty else { return segmentID }
+        confirmedTranslatedSegments.append(ConfirmedSegment(id: segmentID, text: trimmed))
+        rebuildConfirmedTranslatedDisplay(fallbackText: trimmed)
+        return segmentID
+    }
+
+    private func upsertConfirmedTranslation(id: UUID, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !retiredTranslatedSegmentIDs.contains(id) else { return }
+        if let idx = confirmedTranslatedSegments.firstIndex(where: { $0.id == id }) {
+            confirmedTranslatedSegments[idx].text = trimmed
         } else {
-            confirmedTranslatedSegments.append(trimmed)
+            confirmedTranslatedSegments.append(ConfirmedSegment(id: id, text: trimmed))
         }
-        var joined = Self.joinSegmentList(confirmedTranslatedSegments)
+        rebuildConfirmedTranslatedDisplay(fallbackText: trimmed)
+    }
+
+    private func rebuildConfirmedTranslatedDisplay(fallbackText: String) {
+        var joined = Self.joinSegmentList(confirmedTranslatedSegments.map(\.text))
         let fSize = CGFloat(fontSize)
         let lSpacing = fSize * 0.28
         var firstDropped: String?
@@ -1738,14 +1826,14 @@ final class SubtitleViewModel: ObservableObject {
                 firstDropped = rolled.dropped
             }
             if rolled.remaining.isEmpty {
-                joined = trimmed
+                joined = fallbackText
                 break
             }
             joined = rolled.remaining
         }
         confirmedTranslatedText = joined
         if guardLoops > 0 {
-            confirmedTranslatedSegments = joined.isEmpty ? [] : [joined]
+            trimTranslatedSegments(toMatchRemaining: joined)
             let isSourcePrimary = (displayMode == .sourceOnly || isSameLanguageAsTarget)
             if !isSourcePrimary, let dropped = firstDropped {
                 triggerPrimaryRollUp(dropped: dropped)
@@ -1913,6 +2001,7 @@ final class SubtitleViewModel: ObservableObject {
         volatileThrottleTask?.cancel()
         volatileThrottleTask = nil
         pendingVolatileTranslateTask?.cancel()
+        pendingVolatileTranslateTask = nil
         queuedVolatileText = nil
         queuedVolatileSourceLang = nil
         isTranslatingVolatile = false
@@ -1935,11 +2024,16 @@ final class SubtitleViewModel: ObservableObject {
 
         if let config {
             let hadFastPreview = !volatileTranslatedText.isEmpty
+            let segmentID = UUID()
             if hadFastPreview {
                 let sourceForFinal = lastVolatileRawTranslation.isEmpty ? volatileTranslatedText : lastVolatileRawTranslation
-                commitConfirmedTranslation(sourceForFinal)
-                volatileTranslatedText = ""
-                resetVolatilePrefixStabilizer()
+                commitConfirmedTranslation(sourceForFinal, segmentID: segmentID)
+            }
+            // Clear the volatile slot synchronously BEFORE launching async LLM refinement
+            // so an incoming next sentence's volatile preview is never wiped on completion.
+            volatileTranslatedText = ""
+            resetVolatilePrefixStabilizer()
+            if hadFastPreview {
                 overlayController.adjustHeightIfNeeded()
             }
             let target = targetLanguage
@@ -1948,24 +2042,36 @@ final class SubtitleViewModel: ObservableObject {
                 defer { self.confirmedLLMTasks.removeValue(forKey: requestID) }
                 guard !Task.isCancelled, self.isRunning, contextID == self.llmContextID else { return }
                 do {
-                    let res = try await llmTranslator.translate(text: text, sourceLang: sourceLang, targetLang: target, config: config, contextID: contextID, recordHistory: true)
+                    let res = try await llmTranslator.translateStream(
+                        text: text,
+                        sourceLang: sourceLang,
+                        targetLang: target,
+                        config: config,
+                        contextID: contextID,
+                        recordHistory: true
+                    ) { partial in
+                        // When there was no fast preview, stream tokens directly into the confirmed slot for low TTFT
+                        guard !hadFastPreview else { return }
+                        Task { @MainActor in
+                            guard self.isRunning, contextID == self.llmContextID else { return }
+                            let clipped = self.trimToDisplayWindow(partial, maxChars: Self.recommendedDisplayMaxChars(for: partial))
+                            self.upsertConfirmedTranslation(id: segmentID, text: clipped)
+                            self.overlayController.adjustHeightIfNeeded()
+                        }
+                    }
                     guard self.isRunning, contextID == self.llmContextID else { return }
                     if !res.text.isEmpty {
                         let finalized = self.trimToDisplayWindow(res.text, maxChars: Self.recommendedDisplayMaxChars(for: res.text))
-                        self.commitConfirmedTranslation(finalized, replacingLast: hadFastPreview)
-                        self.volatileTranslatedText = ""
-                        self.resetVolatilePrefixStabilizer()
+                        self.upsertConfirmedTranslation(id: segmentID, text: finalized)
                         self.errorMessage = nil
                         self.overlayController.adjustHeightIfNeeded()
                     }
                 } catch {
-                    guard self.isRunning, contextID == self.llmContextID else { return }
+                    guard !Task.isCancelled, self.isRunning, contextID == self.llmContextID else { return }
                     let session = self.sessionFor(source: sourceLang, target: target)
                     if let fallback = try? await session.translate(text), self.isRunning, contextID == self.llmContextID {
                         let finalized = self.trimToDisplayWindow(fallback.targetText, maxChars: Self.recommendedDisplayMaxChars(for: fallback.targetText))
-                        self.commitConfirmedTranslation(finalized, replacingLast: hadFastPreview)
-                        self.volatileTranslatedText = ""
-                        self.resetVolatilePrefixStabilizer()
+                        self.upsertConfirmedTranslation(id: segmentID, text: finalized)
                         self.overlayController.adjustHeightIfNeeded()
                     }
                 }
@@ -1973,6 +2079,8 @@ final class SubtitleViewModel: ObservableObject {
             return
         }
 
+        volatileTranslatedText = ""
+        resetVolatilePrefixStabilizer()
         let session = sessionFor(source: sourceLang, target: targetLanguage)
         self.translationSession = session
         Task {
@@ -1982,8 +2090,6 @@ final class SubtitleViewModel: ObservableObject {
                 guard self.isRunning, contextID == self.llmContextID else { return }
                 let finalized = self.trimToDisplayWindow(response.targetText, maxChars: Self.recommendedDisplayMaxChars(for: response.targetText))
                 self.commitConfirmedTranslation(finalized)
-                self.volatileTranslatedText = ""
-                self.resetVolatilePrefixStabilizer()
                 self.errorMessage = nil
                 self.overlayController.adjustHeightIfNeeded()
             } catch {
@@ -2011,7 +2117,8 @@ final class SubtitleViewModel: ObservableObject {
         // Semantic micro-buffering:
         // 1) Hold tiny sentence starts for 220ms and drop them if they remain isolated noise.
         // 2) Hold dangling English modifiers (e.g. "at the right", "of the") for 380ms so the next content word lands first.
-        // 3) Flush immediately at clause punctuation; pace steady updates at 160ms (Apple NMT) / 250ms (LLM).
+        // 3) Flush immediately at clause punctuation; pace steady updates at 160ms (Apple NMT / local LLM) / 250ms (cloud LLM).
+        let localLLMVolatile = !llmHybridFastPreview && (liveLLMConfiguration?.isLocalEndpoint == true)
         let useLLMVolatile = !llmHybridFastPreview && liveLLMConfiguration != nil
         let hasPunctuation = Self.endsWithClauseOrTerminalPunctuation(text)
         if volatileTranslatedText.isEmpty && Self.isTinyInitialFragment(text) && !hasPunctuation {
@@ -2039,7 +2146,7 @@ final class SubtitleViewModel: ObservableObject {
             return
         }
 
-        let minInterval: CFAbsoluteTime = hasPunctuation ? 0.02 : (useLLMVolatile ? 0.25 : 0.16)
+        let minInterval: CFAbsoluteTime = hasPunctuation ? 0.02 : (useLLMVolatile && !localLLMVolatile ? 0.25 : 0.16)
         let elapsed = CFAbsoluteTimeGetCurrent() - lastVolatileTranslateDispatchTime
         if elapsed < minInterval {
             let delayNs = UInt64((minInterval - elapsed) * 1_000_000_000)
@@ -2077,9 +2184,24 @@ final class SubtitleViewModel: ObservableObject {
                 self.lastVolatileTranslateDispatchTime = CFAbsoluteTimeGetCurrent()
                 let config = self.llmHybridFastPreview ? nil : self.liveLLMConfiguration
                 if let config {
-                    if let res = try? await self.llmTranslator.translate(text: currentText, sourceLang: currentLang, targetLang: self.targetLanguage, config: config, contextID: contextID, recordHistory: false),
-                       !Task.isCancelled, self.isRunning, contextID == self.llmContextID, !res.text.isEmpty {
-                        self.lastTranslatedVolatileNorm = norm
+                    let expectedNorm = norm
+                    if let res = try? await self.llmTranslator.translateStream(
+                        text: currentText,
+                        sourceLang: currentLang,
+                        targetLang: self.targetLanguage,
+                        config: config,
+                        contextID: contextID,
+                        recordHistory: false,
+                        onPartial: { partial in
+                            Task { @MainActor in
+                                guard self.isRunning, contextID == self.llmContextID,
+                                      self.isTranslatingVolatile else { return }
+                                self.applyVolatileTranslation(partial)
+                                self.overlayController.adjustHeightIfNeeded()
+                            }
+                        }
+                    ), !Task.isCancelled, self.isRunning, contextID == self.llmContextID, !res.text.isEmpty {
+                        self.lastTranslatedVolatileNorm = expectedNorm
                         self.applyVolatileTranslation(res.text)
                         self.errorMessage = nil
                         self.overlayController.adjustHeightIfNeeded()
@@ -2109,7 +2231,7 @@ final class SubtitleViewModel: ObservableObject {
                 if let next = self.queuedVolatileText, let nextLang = self.queuedVolatileSourceLang {
                     self.queuedVolatileText = nil
                     self.queuedVolatileSourceLang = nil
-                    let loopInterval: CFAbsoluteTime = config == nil ? 0.14 : 0.25
+                    let loopInterval: CFAbsoluteTime = (config == nil || config?.isLocalEndpoint == true) ? 0.14 : 0.25
                     let sinceLast = CFAbsoluteTimeGetCurrent() - self.lastVolatileTranslateDispatchTime
                     if sinceLast < loopInterval {
                         try? await Task.sleep(nanoseconds: UInt64((loopInterval - sinceLast) * 1_000_000_000))
