@@ -247,8 +247,8 @@ final class OverlayWindowController: NSObject, NSWindowDelegate {
 
     func adjustHeightIfNeeded() {
         guard let panel, let vm = viewModel, vm.autoAdjustHeight else { return }
-        // Never mutate window frame while user is dragging, resizing, holding Command, or just finished dragging.
-        guard !isUserDragging, !isUserResizing, !vm.isCommandPressed, !isProgrammaticFrameChange else { return }
+        // Never mutate window frame while user is dragging, resizing, holding Command, rolling up, or just finished dragging.
+        guard !isUserDragging, !isUserResizing, !vm.isCommandPressed, !isProgrammaticFrameChange, vm.ghostFirstLine.isEmpty else { return }
         guard Date().timeIntervalSince(lastManualMoveTime) > 0.6 else { return }
 
         let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
@@ -259,15 +259,15 @@ final class OverlayWindowController: NSObject, NSWindowDelegate {
 
         let primaryText = vm.renderedPrimaryFullText
         let secondaryText = vm.showSourceText ? vm.renderedSecondaryFullText : ""
-        let sig = "\(primaryText)|\(secondaryText)|\(Int(vm.fontSize))|\(Int(contentWidth))"
+        let sig = "\(primaryText)|\(secondaryText)|\(Int(vm.fontSize))|\(vm.subtitleFont.rawValue)|\(Int(contentWidth))"
         if sig == lastLayoutSignature { return }
         lastLayoutSignature = sig
 
-        let primaryFont = NSFont.systemFont(ofSize: CGFloat(vm.fontSize), weight: .medium)
-        let secondaryFont = NSFont.systemFont(ofSize: CGFloat(max(13, vm.fontSize - 5)), weight: .regular)
+        let primaryFont = vm.subtitleFont.makeNSFont(size: CGFloat(vm.fontSize), weight: .medium)
+        let secondaryFont = vm.subtitleFont.makeNSFont(size: CGFloat(max(13, vm.fontSize - 5)), weight: .regular)
 
         let primaryStyle = NSMutableParagraphStyle()
-        primaryStyle.lineSpacing = CGFloat(vm.fontSize) * 0.35
+        primaryStyle.lineSpacing = CGFloat(vm.fontSize) * 0.28
 
         var totalHeight: CGFloat = 0
         if !primaryText.isEmpty {
@@ -586,6 +586,13 @@ struct SubtitleOverlayView: View {
     @ObservedObject var viewModel: SubtitleViewModel
     let openSettings: () -> Void
 
+    private var primaryLineStep: CGFloat {
+        let nsFont = viewModel.subtitleFont.makeNSFont(size: CGFloat(viewModel.fontSize), weight: .medium)
+        let lineHeight = ceil(nsFont.ascender - nsFont.descender + nsFont.leading)
+        let lineSpacing = CGFloat(viewModel.fontSize) * 0.28
+        return lineHeight + lineSpacing
+    }
+
     private var showHUD: Bool {
         viewModel.isCommandPressed || !viewModel.clickThrough
     }
@@ -822,23 +829,69 @@ struct SubtitleOverlayView: View {
                     }
                     .shadow(color: .black.opacity(0.9), radius: 1.5, x: 0, y: 1)
                     .shadow(color: .black.opacity(0.5), radius: 5, x: 0, y: 2)
+                    .transaction { $0.animation = nil }
                 }
 
                 if hasPrimary {
-                    buildSingleUtterancePrimaryText(
-                        confirmed: primaryConfirmed,
-                        volatile: primaryVolatile,
-                        lockedPrefix: lockedPrefix,
-                        activeTail: activeTail,
-                        warmWhite: warmWhite
+                    let lineStep = primaryLineStep
+                    let ghostLine = viewModel.ghostFirstLine
+                    let progress = viewModel.rollUpProgress
+                    let isRolling = !ghostLine.isEmpty
+                    let primaryYOffset: CGFloat = isRolling ? lineStep * (1.0 - progress) : 0
+                    let ghostYOffset: CGFloat = -lineStep * progress
+                    let ghostFade: Double = Double(max(0, 1.0 - progress))
+
+                    ZStack(alignment: .topLeading) {
+                        if isRolling {
+                            Text(ghostLine)
+                                .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
+                                .foregroundStyle(warmWhite.opacity(ghostFade))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .offset(y: ghostYOffset)
+                                .shadow(color: .black.opacity(0.95 * ghostFade), radius: 1.4, x: 0, y: 1)
+                                .shadow(color: .black.opacity(0.62 * ghostFade), radius: 7, x: 0, y: 2)
+                                .allowsHitTesting(false)
+                        }
+
+                        buildPageFillPrimaryText(
+                            confirmed: primaryConfirmed,
+                            volatile: primaryVolatile,
+                            lockedPrefix: lockedPrefix,
+                            activeTail: activeTail,
+                            warmWhite: warmWhite
+                        )
+                        .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
+                        .lineSpacing(CGFloat(viewModel.fontSize) * 0.28)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .offset(y: primaryYOffset)
+                        .shadow(color: .black.opacity(0.95), radius: 1.4, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.62), radius: 7, x: 0, y: 2)
+                    }
+                    .transaction { $0.animation = nil }
+                    .padding(.vertical, 2)
+                    .clipped()
+                    .mask(
+                        Group {
+                            if isRolling {
+                                VStack(spacing: 0) {
+                                    LinearGradient(
+                                        colors: [.clear, .black],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    .frame(height: 8)
+                                    Color.black
+                                }
+                            } else {
+                                Color.black
+                            }
+                        }
                     )
-                    .font(viewModel.subtitleFont.makeFont(size: viewModel.fontSize, weight: .medium))
-                    .lineSpacing(CGFloat(viewModel.fontSize) * 0.28)
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .shadow(color: .black.opacity(0.95), radius: 1.4, x: 0, y: 1)
-                    .shadow(color: .black.opacity(0.62), radius: 7, x: 0, y: 2)
+                    .padding(.vertical, -2)
                 }
             }
             .frame(minWidth: minAnchoredWidth, maxWidth: stageWidth, alignment: .leading)
@@ -846,32 +899,40 @@ struct SubtitleOverlayView: View {
             .padding(.vertical, viewModel.textHuggingBackdrop ? 9 : 11)
             .background(backdropShape(opacity: effectiveBackdropOpacity))
             .frame(maxWidth: stageWidth + 44, alignment: .center)
-            .transaction { $0.animation = nil }
         }
     }
 
-    private func buildSingleUtterancePrimaryText(
+    private func buildPageFillPrimaryText(
         confirmed: String,
         volatile: String,
         lockedPrefix: String,
         activeTail: String,
         warmWhite: Color
     ) -> Text {
-        // Keep the previous finalized sentence anchored at x=0 until the next sentence's first
-        // readable translation lands, then swap in-place so the reading focus never jumps horizontally.
+        // Keep all settled text (confirmed + locked prefix) in steady warm white so colors
+        // never flicker between gray and white; only the actively streaming tail is gently softer.
         if volatile.isEmpty {
             return Text(confirmed).foregroundStyle(warmWhite)
         }
-        return buildStabilizedVolatileText(lockedPrefix: lockedPrefix, activeTail: activeTail, warmWhite: warmWhite)
+        let volatilePart = buildStabilizedVolatileText(lockedPrefix: lockedPrefix, activeTail: activeTail, warmWhite: warmWhite)
+        if confirmed.isEmpty {
+            return volatilePart
+        }
+        let needsSpace: Bool = {
+            guard let last = confirmed.last else { return false }
+            return !"。！？，；：…".contains(last)
+        }()
+        let confirmedPart = Text(needsSpace ? "\(confirmed) " : confirmed).foregroundStyle(warmWhite)
+        return Text("\(confirmedPart)\(volatilePart)")
     }
 
     private func buildStabilizedVolatileText(lockedPrefix: String, activeTail: String, warmWhite: Color) -> Text {
-        let draftTint = Color(red: 0.85, green: 0.89, blue: 0.95)
+        let streamingTint = warmWhite.opacity(0.74)
         if lockedPrefix.isEmpty {
-            return Text(activeTail).foregroundStyle(draftTint.opacity(0.74))
+            return Text(activeTail).foregroundStyle(streamingTint)
         }
         let lockedPart = Text(lockedPrefix).foregroundStyle(warmWhite)
-        let tailPart = Text(activeTail).foregroundStyle(draftTint.opacity(0.64))
+        let tailPart = Text(activeTail).foregroundStyle(streamingTint)
         return Text("\(lockedPart)\(tailPart)")
     }
 

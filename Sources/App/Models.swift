@@ -285,6 +285,29 @@ enum SubtitleFontFamily: String, CaseIterable, Identifiable {
             return .system(size: size, weight: weight, design: .monospaced)
         }
     }
+
+    func makeNSFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        let base = NSFont.systemFont(ofSize: size, weight: weight)
+        switch self {
+        case .system:
+            return base
+        case .pingFang:
+            let name = (weight == .semibold || weight == .bold || weight == .medium) ? "PingFangSC-Medium" : "PingFangSC-Regular"
+            return NSFont(name: name, size: size) ?? base
+        case .songti:
+            let name = (weight == .semibold || weight == .bold) ? "STSongti-SC-Bold" : "STSongti-SC-Regular"
+            return NSFont(name: name, size: size) ?? base
+        case .rounded:
+            if let desc = base.fontDescriptor.withDesign(.rounded), let f = NSFont(descriptor: desc, size: size) { return f }
+            return base
+        case .serif:
+            if let desc = base.fontDescriptor.withDesign(.serif), let f = NSFont(descriptor: desc, size: size) { return f }
+            return base
+        case .mono:
+            if let desc = base.fontDescriptor.withDesign(.monospaced), let f = NSFont(descriptor: desc, size: size) { return f }
+            return NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+        }
+    }
 }
 
 enum DockPosition: String, CaseIterable, Identifiable {
